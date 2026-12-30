@@ -83,7 +83,7 @@ fn hotel_site(lines: &mut Vec<Line>, facts: &Facts) {
 }
 
 /// ufw is on: are 80/443 open the way web access says (only Cloudflare's ranges behind Cloudflare, otherwise everyone),
-/// and is Polaris' 2096 closed to everyone but the websocket proxy?
+/// and is the emulator's 2096 closed to everyone but the websocket proxy?
 fn firewall_line(facts: &Facts) -> Line {
     let rerun = t("Run the Web access or Harden step again: they set the rules for 80 and 443 to the Cloudflare choice (the websocket proxy's rules stay).");
     if facts.cloudflare && facts.web_open_to_all {
@@ -96,7 +96,7 @@ fn firewall_line(facts: &Facts) -> Line {
         line(
             Status::Warning,
             t("Firewall"),
-            t("Port 2096 (Polaris) is open to everyone; only the websocket proxy needs it. Run the Harden step again.").into(),
+            t("Port 2096 (the emulator) is open to everyone; only the websocket proxy needs it. Run the Harden step again.").into(),
             None,
         )
     } else if facts.cloudflare {
@@ -215,10 +215,12 @@ pub fn classify(facts: &Facts) -> Vec<Line> {
         (Service::Running, false) => lines.push(line(
             Status::Warning,
             t("Emulator"),
-            t("Running, but port 3000 does not answer: it may still be loading, or it is stuck.").into(),
+            tf("Running, but port {port} does not answer: it may still be loading, or it is stuck.", &[("port", &facts.emulator_port_number.to_string())]),
             Some(Fix::RestartEmulator),
         )),
-        (Service::Running, true) => lines.push(line(Status::Ok, t("Emulator"), t("Running; port 3000 answers.").into(), None)),
+        (Service::Running, true) => {
+            lines.push(line(Status::Ok, t("Emulator"), tf("Running; port {port} answers.", &[("port", &facts.emulator_port_number.to_string())]), None))
+        }
         (state, _) => service(&mut lines, t("Emulator"), state, Some(Fix::RestartEmulator)),
     }
     service(&mut lines, "MariaDB", facts.mariadb, Some(Fix::RestartMariaDb));
