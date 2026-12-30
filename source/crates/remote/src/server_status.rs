@@ -135,6 +135,9 @@ pub struct RepositoryUpdate {
     pub target: Option<String>,
     pub behind: i32,
     pub newest: Option<String>,
+    /// The commit the running program was built from ("abc1234  date  subject"), for a dev build of Octane-Emulator,
+    /// whose source folder can be at another commit than the one that runs.
+    pub built: Option<String>,
 }
 
 impl RepositoryUpdate {
@@ -260,8 +263,8 @@ fn repositories() -> Vec<(&'static str, String, Option<&'static str>)> {
     let mut list = vec![
         // Its release, or its dev branch built in emulator::source_directory (the first row has blocks of its own).
         ("Emulator (Octane-Emulator)", emulator::repository(), Some(emulator::OCTANE_EMULATOR)),
-        ("Octane", octane::octane(), Some("duckietm/Octane")),
-        ("Octane-Renderer", octane::renderer(), Some("duckietm/Octane-Renderer")),
+        ("Octane UI", octane::octane(), Some("Octane-Emulator/Octane-UI")),
+        ("Octane-Renderer", octane::renderer(), Some("Octane-Emulator/Octane-Renderer")),
         // An addon: without its clone the scripts print nothing for it, and the dashboard leaves its row out.
         (octane_cms::NAME, octane_cms::directory().to_string(), Some(octane_cms::GITHUB)),
     ];
@@ -294,14 +297,33 @@ case "$src" in
   "release "*)
     echo "repo0 release|${src#release }|$(date -r {{Emulator}}/{{Program}} '+%Y-%m-%d %H:%M' 2>/dev/null)|Octane-Emulator ${src#release }" ;;
   "dev "*)
+    # The commit the program was built from, not where the source folder is now.
+    c=${src#dev }
     d={{Source}}
-    echo "repo0 $(git -c safe.directory="$d" -C "$d" rev-parse --abbrev-ref HEAD 2>/dev/null)|$(git -c safe.directory="$d" -C "$d" log -1 --format='%h|%cd|%s' --date=format:'%Y-%m-%d %H:%M' 2>/dev/null)" ;;
+    # Without that commit in the clone: when the program was built.
+    echo "repo0 {{Branch}}|$(git -c safe.directory="$d" -C "$d" log -1 --format='%h|%cd|%s' --date=format:'%Y-%m-%d %H:%M' "$c" 2>/dev/null || echo "$c|$(date -r {{Emulator}}/{{Program}} '+%Y-%m-%d %H:%M' 2>/dev/null)|")" ;;
   *)
 {{Polaris}} ;;
 esac"#;
 
 /// The emulator's row of [`updates`]: the newest release against the one installed (1 behind when they differ), the
 /// dev branch's new commits, or the Polaris clone's.
+/// A dev build: the commits on the dev branch since the one the program was built from, and that commit.
+const DEV_UPDATE_BLOCK: &str = r#"c=${src#dev }
+d={{Source}}
+if [ -d "$d/.git" ]; then
+  g() { git -c safe.directory="$d" -C "$d" "$@"; }
+  # No --depth: the clone is shallow, and this fetches the commits from the branch down to what it has.
+  timeout 30 git -c safe.directory="$d" -C "$d" fetch --quiet origin {{Branch}} 2>/dev/null
+  t=origin/{{Branch}}
+  g rev-parse --verify -q "$t" >/dev/null || t=FETCH_HEAD
+  n=$(g rev-list --count "$c..$t" 2>/dev/null) || n=
+  # A built commit the clone no longer has: at least one new when the branch is elsewhere.
+  [ -n "$n" ] || n=$([ "$(g rev-parse --short "$t" 2>/dev/null)" = "$c" ] && echo 0 || echo 1)
+  echo "repo0 {{Branch}}|{{Branch}}|$n|$(g log -1 --format='%h|%cd|%s' --date=format:'%Y-%m-%d %H:%M' "$t" 2>/dev/null)"
+  echo "built0 $(g log -1 --format='%h  %cd  %s' --date=format:'%Y-%m-%d %H:%M' "$c" 2>/dev/null || echo "$c")"
+fi"#;
+
 const EMULATOR_UPDATE_BLOCK: &str = r#"src=$(head -1 {{Emulator}}/{{SourceFile}} 2>/dev/null)
 case "$src" in
   "release "*)
@@ -318,7 +340,8 @@ esac"#;
 const VERSION_BUILDS: &str = r#"
 src=$(head -1 {{Directory}}/{{SourceFile}} 2>/dev/null)
 jar=$(ls -t {{Directory}}/target/Polaris-*-jar-with-dependencies.jar {{Directory}}/target/Habbo-*-jar-with-dependencies.jar 2>/dev/null | head -1)
-if [ -n "$src" ]; then echo "jar ${src#release }"; elif [ -n "$jar" ]; then echo "jar $(basename "$jar" -jar-with-dependencies.jar)"; fi
+# A dev build has no version of its own: its row shows the commit.
+case "$src" in "release "*) echo "jar ${src#release }" ;; "dev "*) ;; *) [ -z "$jar" ] || echo "jar $(basename "$jar" -jar-with-dependencies.jar)" ;; esac
 [ -f {{Octane}}/package.json ] && echo "octane $(grep -m1 '"version"' {{Octane}}/package.json | cut -d'"' -f4)"
 [ -f {{Renderer}}/package.json ] && echo "renderer $(grep -m1 '"version"' {{Renderer}}/package.json | cut -d'"' -f4)"
 [ -f {{OctaneCms}}/package.json ] && echo "octanecms $(grep -m1 '"version"' {{OctaneCms}}/package.json | cut -d'"' -f4)"
@@ -339,6 +362,7 @@ pub fn versions_script() -> String {
                         ("SourceFile", emulator::SOURCE_FILE),
                         ("Program", emulator::PROGRAM),
                         ("Source", &emulator::source_directory()),
+                        ("Branch", emulator::DEV_BRANCH),
                         ("Polaris", &block),
                     ],
                 )
@@ -421,7 +445,7 @@ pub fn updates_script(settings: &InstallerSettings) -> String {
             let want = shell_quote(&r.2.map(|github| settings.branch_for(github)).unwrap_or_default());
             let block = fill(UPDATE_BLOCK, &[("Directory", &r.1), ("i", &i.to_string()), ("want", &want)]);
             if i == 0 {
-                let dev = fill(UPDATE_BLOCK, &[("Directory", &emulator::source_directory()), ("i", "0"), ("want", emulator::DEV_BRANCH)]);
+                let dev = fill(DEV_UPDATE_BLOCK, &[("Source", &emulator::source_directory()), ("Branch", emulator::DEV_BRANCH)]);
                 fill(
                     EMULATOR_UPDATE_BLOCK,
                     &[
@@ -468,6 +492,7 @@ pub fn parse_updates(output: &str) -> Vec<RepositoryUpdate> {
             target: part(&parts, 1),
             behind: part(&parts, 2).and_then(|b| b.trim().parse().ok()).unwrap_or(0),
             newest: (!newest.is_empty()).then_some(newest),
+            built: lines.get(&format!("built{i}")).map(|b| b.trim().to_string()).filter(|b| !b.is_empty()),
         });
     }
     updates
@@ -828,8 +853,17 @@ octanecms 0.9.1\n";
         assert_eq!(versions[0].date.as_deref(), Some("2026-10-30 21:15"));
         assert_eq!(versions[0].subject.as_deref(), Some("Fix wired|with a pipe"));
         assert_eq!(versions[0].build.as_deref(), Some("Polaris-4.2.0"));
-        assert_eq!(versions[1].name, "Octane");
+        assert_eq!(versions[1].name, "Octane UI");
         assert_eq!(versions[1].build.as_deref(), Some("v1.6.3"));
+    }
+
+    #[test]
+    fn a_dev_build_counts_from_the_commit_it_was_built_from() {
+        let updates = parse_updates("repo0 dev|dev|2|4cb0aea|2026-12-30 13:31|c5\nbuilt0 cb67e28  2026-12-30 13:31  c3\n");
+        assert_eq!(updates[0].behind, 2);
+        assert_eq!(updates[0].built.as_deref(), Some("cb67e28  2026-12-30 13:31  c3"));
+        assert!(!updates[0].switches_branch());
+        assert_eq!(parse_updates("repo0 main|main|0|abc|d|s\n")[0].built, None);
     }
 
     #[test]
@@ -856,6 +890,42 @@ octanecms 0.9.1\n";
         assert_eq!(versions[0].commit.as_deref(), Some("v1.05"));
         assert_eq!(versions[0].subject.as_deref(), Some("Octane-Emulator v1.05"));
         assert_eq!(versions[0].build.as_deref(), Some("v1.05"));
+    }
+
+    #[test]
+    #[cfg_attr(windows, ignore = "the blocks run on the Linux server; Windows' bash is the WSL launcher")]
+    fn the_emulator_row_shows_the_date_of_the_commit_a_dev_build_came_from() {
+        let dir = std::env::temp_dir().join(format!("aio-emulator-dev-row-{}", std::process::id()));
+        let source = dir.join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(&source).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).env("GIT_COMMITTER_DATE", "2026-12-01T10:20:00").output().unwrap();
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        git(&["init", "-q", "-b", "dev"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "Fix pets"]);
+        let commit = git(&["rev-parse", "--short", "HEAD"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "Newer, not built"]);
+        std::fs::write(dir.join(emulator::SOURCE_FILE), format!("dev {commit}\n")).unwrap();
+        std::fs::write(dir.join(emulator::PROGRAM), "").unwrap();
+        let script = |source: &str| {
+            fill(
+                EMULATOR_VERSION_BLOCK,
+                &[("Emulator", dir.to_str().unwrap()), ("SourceFile", emulator::SOURCE_FILE), ("Program", emulator::PROGRAM), ("Source", source), ("Branch", "dev"), ("Polaris", "echo polaris")],
+            )
+        };
+        let run = |script: String| String::from_utf8(std::process::Command::new("bash").arg("-c").arg(&script).output().unwrap().stdout).unwrap();
+        let built = parse_versions(&run(script(source.to_str().unwrap())));
+        let gone = parse_versions(&run(script("/nowhere")));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(built[0].branch.as_deref(), Some("dev"));
+        assert_eq!(built[0].commit.as_deref(), Some(commit.as_str()));
+        assert_eq!(built[0].date.as_deref(), Some("2026-12-01 10:20"));
+        assert_eq!(built[0].subject.as_deref(), Some("Fix pets"));
+        assert_eq!(built[0].build, None);
+        // The source folder without that commit: the date the program was built.
+        assert_eq!(gone[0].commit.as_deref(), Some(commit.as_str()));
+        assert!(gone[0].date.as_deref().is_some_and(|d| d.len() == 16), "{gone:?}");
     }
 
     /// Runs the blocks with bash, as the Linux server does. Windows' `bash` is the WSL launcher, which without a

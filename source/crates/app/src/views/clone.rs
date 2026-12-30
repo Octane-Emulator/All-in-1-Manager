@@ -20,13 +20,13 @@ use crate::i18n::{n, t, tf};
 /// downloads Octane-Emulator's release (or builds its dev branch).
 pub fn steps() -> Vec<Arc<dyn InstallStep>> {
     vec![
-        Arc::new(CloneStep::new("Octane", n("Client"), "duckietm/Octane", octane::octane, n("The Octane browser client: the hotel's user interface."))),
+        Arc::new(CloneStep::new("Octane UI", n("Client"), "Octane-Emulator/Octane-UI", octane::octane, n("The Octane UI browser client: the hotel's user interface."))),
         Arc::new(CloneStep::new(
             "Renderer",
             n("Octane-Renderer"),
-            "duckietm/Octane-Renderer",
+            "Octane-Emulator/Octane-Renderer",
             octane::renderer,
-            n("The Octane Renderer: draws rooms, avatars and furniture for Octane."),
+            n("The Octane Renderer: draws rooms, avatars and furniture for Octane UI."),
         )),
     ]
 }
@@ -319,14 +319,14 @@ mod tests {
 
     #[test]
     fn note_only_with_a_clone() {
-        assert_eq!(branch_note("/var/www/Octane", None, "main"), None);
+        assert_eq!(branch_note("/var/www/Octane-UI", None, "main"), None);
         assert_eq!(
-            branch_note("/var/www/Octane", Some("Dev"), "dev").as_deref(),
-            Some("/var/www/Octane is on Dev: the step updates that branch.")
+            branch_note("/var/www/Octane-UI", Some("Dev"), "dev").as_deref(),
+            Some("/var/www/Octane-UI is on Dev: the step updates that branch.")
         );
         assert_eq!(
-            branch_note("/var/www/Octane", Some("main"), "dev").as_deref(),
-            Some("/var/www/Octane is on main: the step switches to dev and updates it.")
+            branch_note("/var/www/Octane-UI", Some("main"), "dev").as_deref(),
+            Some("/var/www/Octane-UI is on main: the step switches to dev and updates it.")
         );
     }
 
@@ -334,6 +334,6 @@ mod tests {
     fn steps_match_the_server_wizard() {
         let steps = steps();
         let titles: Vec<String> = steps.iter().map(|s| s.title()).collect();
-        assert_eq!(titles, ["Octane", "Renderer"]);
+        assert_eq!(titles, ["Octane UI", "Renderer"]);
     }
 }

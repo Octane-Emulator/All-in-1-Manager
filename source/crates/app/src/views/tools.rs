@@ -53,6 +53,7 @@ enum Tool {
     RestartNginx,
     RestartTraefik,
     RestartAll,
+    CleanupEmulator,
     FixVisitorIps,
     FirewallRules,
     EnableFirewall,
@@ -91,6 +92,7 @@ impl Tool {
             Tool::RestartNginx => (n("Restart NGINX"), n("And PHP-FPM (AtomCMS)"), Icon::Globe),
             Tool::RestartTraefik => (n("Restart Traefik"), n("The Docker container on 80/443"), Icon::Swap),
             Tool::RestartAll => (n("Restart all"), n("MariaDB, emulator, NGINX, Traefik"), Icon::Play),
+            Tool::CleanupEmulator => (n("Clean up emulator folder"), n("Polaris' leftovers and other stray files out, packed in an archive in /root first"), Icon::Folder),
             Tool::FixVisitorIps => (n("Fix visitor IPs"), n("The players' real IP behind Cloudflare: Traefik, NGINX and Polaris"), Icon::Globe),
             Tool::FirewallRules => (n("Firewall rules"), n("See, add and remove ufw rules (ports, addresses); SSH stays open for you"), Icon::Shield),
             Tool::EnableFirewall => (n("Enable firewall"), n("ufw on: SSH, 80 and 443 only (the Harden step's rules)"), Icon::Shield),
@@ -103,12 +105,12 @@ impl Tool {
             Tool::FurnitureLanguage => (n("Furniture language"), n("The furniture names in another hotel's language; the database follows"), Icon::Globe),
             Tool::CheckMultiheight => (n("Check multiheight"), n("Every multiheight against the states of the furni's .hab; too many heights fixed"), Icon::Wrench),
             Tool::RecoverSqlPassword => (n("Recover SQL password"), n("New MariaDB root password, saved in configuration"), Icon::Key),
-            Tool::CheckUpdates => (n("Check for updates"), n("git fetch: what is new for the emulator, Octane and the CMS"), Icon::Download),
+            Tool::CheckUpdates => (n("Check for updates"), n("git fetch: what is new for the emulator, Octane UI and the CMS"), Icon::Download),
             Tool::UpdateSystem => (n("Update system"), n("apt update, upgrade and dist-upgrade"), Icon::Cog),
             Tool::UpdateEmulator => (n("Update emulator"), n("newest release (or dev build), start the new version"), Icon::Server),
-            Tool::UpdateOctane => (n("Update Octane"), n("Octane-Renderer first, then Octane: git pull, fresh yarn install, build"), Icon::Cube),
+            Tool::UpdateOctane => (n("Update Octane UI"), n("Octane-Renderer first, then Octane UI: git pull, fresh yarn install, build"), Icon::Cube),
             Tool::RefreshClientCache => (n("Refresh client cache"), n("gamedata.version set to now: every client loads the gamedata again at its next start"), Icon::History),
-            Tool::SyncOctaneConfig => (n("Sync Octane configuration"), n("New settings of the newest config.example added to config/, live at once; your values stay"), Icon::FolderSync),
+            Tool::SyncOctaneConfig => (n("Sync Octane UI configuration"), n("New settings of the newest config.example added to config/, live at once; your values stay"), Icon::FolderSync),
             Tool::UpdateAtomCms => (n("Update AtomCMS"), n("git pull, composer install, migrations, theme build"), Icon::Puzzle),
             Tool::UpdateOctaneCms => (n("Update Octane CMS"), n("git pull on the chosen branch, npm install, build, restart the service"), Icon::Puzzle),
             Tool::UpdateTraefik => (n("Update Traefik"), n("The newest traefik:v3 image (Docker Hub)"), Icon::Swap),
@@ -141,7 +143,7 @@ impl Tool {
 /// The sections of the page, in order.
 const SECTIONS: [(&str, &[Tool]); 8] = [
     (n("Status"), &[Tool::HealthCheck, Tool::ServerStatus, Tool::EmulatorMonitor, Tool::Terminal]),
-    (n("Services"), &[Tool::RestartEmulator, Tool::RestartMariaDb, Tool::RestartNginx, Tool::RestartTraefik, Tool::RestartAll]),
+    (n("Services"), &[Tool::RestartEmulator, Tool::RestartMariaDb, Tool::RestartNginx, Tool::RestartTraefik, Tool::RestartAll, Tool::CleanupEmulator]),
     (n("Visitors"), &[Tool::FixVisitorIps]),
     (n("Firewall"), &[Tool::FirewallRules, Tool::EnableFirewall, Tool::DisableFirewall]),
     (n("Fail2Ban"), &[Tool::Fail2Ban]),
@@ -606,6 +608,7 @@ impl View for ToolsView {
                         Fix::UpdateSystem => Tool::UpdateSystem,
                         Fix::BackupDatabase => Tool::BackupDatabase,
                         Fix::EnableFirewall => Tool::EnableFirewall,
+                        Fix::CleanupEmulator => Tool::CleanupEmulator,
                     };
                     self.page = Page::Tools;
                     self.start_tool(tool, shared);
@@ -828,9 +831,36 @@ fn update_captions(updates: &[RepositoryUpdate], images: &[ImageStatus], directo
     captions
 }
 
+/// The commit and date a dev build of the emulator was built from, out of [`RepositoryUpdate::built`]
+/// ("abc1234  2026-12-01 10:20  title"); the date is missing when the source folder no longer has the commit.
+fn built_from(update: &RepositoryUpdate) -> Option<(String, Option<String>)> {
+    let built = update.built.as_deref()?;
+    let mut words = built.split_whitespace();
+    let commit = words.next()?.to_string();
+    let date = match (words.next(), words.next()) {
+        (Some(day), Some(time)) if day.len() == 10 && day.as_bytes()[4] == b'-' => Some(format!("{day} {time}")),
+        _ => None,
+    };
+    Some((commit, date))
+}
+
+/// "abc1234 of 2026-12-01 10:20", or the commit alone without a date.
+fn built_text(commit: &str, date: Option<&str>) -> String {
+    match date {
+        Some(date) => tf("{commit} of {date}", &[("commit", commit), ("date", date)]),
+        None => commit.to_string(),
+    }
+}
+
 fn clone_caption(description: &str, clones: &[&RepositoryUpdate]) -> String {
     if clones.is_empty() {
         return description.to_string();
+    }
+    // A dev build of the emulator: which commit runs, before the rest.
+    if let Some((commit, date)) = clones.iter().find_map(|c| built_from(c)) {
+        let plain: Vec<RepositoryUpdate> = clones.iter().map(|c| RepositoryUpdate { built: None, ..(*c).clone() }).collect();
+        let rest = clone_caption(description, &plain.iter().collect::<Vec<_>>());
+        return tf("dev build {built}, {rest}", &[("built", &built_text(&commit, date.as_deref())), ("rest", &rest)]);
     }
     let behind: i32 = clones.iter().map(|c| c.behind).sum();
     let behind_text = behind.to_string();
@@ -853,7 +883,14 @@ fn updates_line(updates: &[RepositoryUpdate]) -> (String, bool) {
     let switching: Vec<_> = updates.iter().filter(|u| u.switches_branch()).collect();
     let mut parts = Vec::new();
     if !behind.is_empty() {
-        let list = behind.iter().map(|u| format!("{} {} on {}", u.name, u.behind, u.counted().unwrap_or_default())).collect::<Vec<_>>().join(", ");
+        let list = behind
+            .iter()
+            .map(|u| match built_from(u) {
+                Some((commit, date)) => format!("{} {} on {} since {}", u.name, u.behind, u.counted().unwrap_or_default(), built_text(&commit, date.as_deref())),
+                None => format!("{} {} on {}", u.name, u.behind, u.counted().unwrap_or_default()),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
         parts.push(tf("New commits: {list}.", &[("list", &list)]));
     }
     if !switching.is_empty() {
@@ -920,6 +957,7 @@ mod tests {
             target: target.map(Into::into),
             behind,
             newest: Some("abc fix".into()),
+            built: None,
         }
     }
 
@@ -966,7 +1004,7 @@ mod tests {
         let images = vec![image("Gitea", "1.22", true, Some("1.23"), None), image("CrowdSec", "1.6", false, None, Some("hub down"))];
         let captions = update_captions(&updates, &images, &dirs());
         assert_eq!(captions[&Tool::UpdateEmulator], "3 new commit(s) · newest release (or dev build), start the new version");
-        assert_eq!(captions[&Tool::UpdateOctane], "to dev, 2 new · Octane-Renderer first, then Octane: git pull, fresh yarn install, build");
+        assert_eq!(captions[&Tool::UpdateOctane], "to dev, 2 new · Octane-Renderer first, then Octane UI: git pull, fresh yarn install, build");
         assert_eq!(captions[&Tool::UpdateAtomCms], "up to date · git pull, composer install, migrations, theme build");
         assert_eq!(captions[&Tool::UpdateTraefik], "The newest traefik:v3 image (Docker Hub)");
         assert_eq!(captions[&Tool::UpdateGitea], "1.23 available · The newest Gitea (gitea/gitea:latest); the repositories stay");
@@ -975,6 +1013,16 @@ mod tests {
         let none = update_captions(&[], &[], &dirs());
         assert_eq!(none[&Tool::UpdateEmulator], "newest release (or dev build), start the new version");
         assert_eq!(none[&Tool::UpdateGitea], "not installed · The newest Gitea (gitea/gitea:latest); the repositories stay");
+    }
+
+    #[test]
+    fn a_dev_build_names_its_commit_and_date() {
+        let mut dev = update("Emulator", "/e", "dev", None, 2);
+        dev.built = Some("abc1234  2026-12-01 10:20  Fix pets".into());
+        assert_eq!(clone_caption("Builds it.", &[&dev]), "dev build abc1234 of 2026-12-01 10:20, 2 new commit(s) · Builds it.");
+        assert_eq!(updates_line(std::slice::from_ref(&dev)).0, "New commits: Emulator 2 on dev since abc1234 of 2026-12-01 10:20.");
+        dev.built = Some("abc1234".into());
+        assert_eq!(clone_caption("Builds it.", &[&dev]), "dev build abc1234, 2 new commit(s) · Builds it.");
     }
 
     #[test]
