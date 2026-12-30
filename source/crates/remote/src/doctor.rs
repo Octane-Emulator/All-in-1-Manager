@@ -81,6 +81,8 @@ pub struct Facts {
     /// What Tools → Clean up emulator folder would remove (Polaris' files after the migration and other strays): the
     /// number of items and their KB. None while Octane-Emulator is not installed or Polaris still runs.
     pub emulator_leftovers: Option<(u32, u64)>,
+    /// Who draws photos (see crate::camera::CameraState).
+    pub camera: crate::camera::CameraState,
 }
 
 const SCRIPT: &str = r#"set +e
@@ -165,6 +167,7 @@ leftovers=$( (
 case "$leftovers" in *STOP=*) ;; *)
   echo "leftovers=$(printf '%s\n' "$leftovers" | grep -c '^ITEM=') $(printf '%s\n' "$leftovers" | sed -n 's/^TOTAL=//p' | head -1)" ;;
 esac
+{{Camera}}
 true"#;
 
 /// The script, with this layout's backup folder and the hotel site's port.
@@ -178,6 +181,7 @@ pub fn script() -> String {
         .replace("{{Octane}}", &crate::octane::octane())
         .replace("{{FirewallWebCheck}}", &crate::harden::firewall_web_check())
         .replace("{{Cleanup}}", &crate::emulator::cleanup_script(false))
+        .replace("{{Camera}}", &crate::camera::state_script())
 }
 
 pub fn parse(output: &str) -> Facts {
@@ -228,6 +232,7 @@ pub fn parse(output: &str) -> Facts {
             let (count, kb) = x.trim().split_once(' ').unwrap_or((x.trim(), "0"));
             Some((count.parse().ok()?, kb.parse().unwrap_or(0)))
         }),
+        camera: crate::camera::CameraState::from_values(&v),
     }
 }
 
