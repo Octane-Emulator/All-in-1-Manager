@@ -169,6 +169,8 @@ struct State {
     offer_change: Option<OfferChangeForm>,
     /// The page a new chat style offer goes on, and its price (credits, points, points type), while one is chosen.
     chat_style_picker: Option<(i64, (i64, i64, i64))>,
+    /// The habbicon picker of a page, while it is open.
+    habbicon_picker: Option<HabbiconPicker>,
     /// The price a furni dragged from Without offer gets: credits, points, points type.
     new_price: (i64, i64, i64),
     /// The furni search of the offer editor (to add furni to a bundle): the text and what it found.
@@ -201,6 +203,8 @@ struct State {
     furnidata_names: Arc<HashMap<String, String>>,
     /// The hotel's chat styles (chat_bubbles), read once per login.
     chat_styles: Arc<ChatStyles>,
+    /// The habbicons the loaded offers sell: offer id -> habbicon_id.
+    habbicons: Arc<HashMap<i64, i64>>,
     furni_asked: HashSet<i64>,
     panes: [Pane; 2],
     two: bool,
@@ -467,6 +471,32 @@ const HC_ICON: &[u8] = include_bytes!("../../assets/catalog/icons/hc_small.png")
 /// The key of a chat bubble among the server files fetched: a bubble image of the Octane client
 /// (src/assets/images/chat/chatbubbles).
 const BUBBLE_KEY: &str = "bubbles/";
+/// Octane's habbicon spritesheet and its map (public/habbicons/default).
+const HABBICON_KEY: &str = "habbicons/";
+
+/// Where a habbicon is on Octane's spritesheet (habbicons.json): its id, name and rectangle in pixels.
+#[derive(Debug, Clone, PartialEq)]
+struct HabbiconSprite {
+    name: String,
+    rect: [f32; 4],
+}
+
+/// The habbicons of habbicons.json by id.
+fn habbicon_sprites(json: &[u8]) -> HashMap<i64, HabbiconSprite> {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(json) else { return HashMap::new() };
+    let number = |v: &serde_json::Value, k: &str| v.get(k).and_then(|n| n.as_f64());
+    value
+        .get("habbicons")
+        .and_then(|h| h.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|h| {
+            let id = h.get("id")?.as_i64()?;
+            let rect = [number(h, "x")? as f32, number(h, "y")? as f32, number(h, "width")? as f32, number(h, "height")? as f32];
+            Some((id, HabbiconSprite { name: h.get("name").and_then(|n| n.as_str()).unwrap_or_default().to_string(), rect }))
+        })
+        .collect()
+}
 
 /// The hotel's chat styles: the style each offer sells (chat_bubbles.catalog_item_id) and their names.
 #[derive(Default)]
@@ -651,6 +681,8 @@ enum Action {
     SortByName(i64),
     OpenBuilder(i64),
     OpenChatStylePicker(i64),
+    OpenHabbiconPicker(i64),
+    NewHabbiconOffer { page: i64, habbicon: i64, name: String },
     OpenOfferChange { ids: Vec<i64>, page: i64 },
     OpenMoveOffers { ids: Vec<i64>, page: i64, copy: bool },
     SortOffers { ids: Vec<i64>, page: i64, sort: OfferSort },
@@ -682,6 +714,10 @@ struct Images {
     generation: u64,
     /// The chat styles sold by offer id (the window's [`State::chat_styles`], none in the Builders Club warehouse).
     chat_styles: Arc<ChatStyles>,
+    /// The habbicon each offer sells (offer id -> habbicon id), as [`State::habbicons`].
+    habbicons: Arc<HashMap<i64, i64>>,
+    /// habbicons.json once fetched.
+    habbicon_sprites: Option<HashMap<i64, HabbiconSprite>>,
     catalogue_folders: Vec<PathBuf>,
     loader: ImageLoader,
     /// The files of the local c_images/catalogue folders (read once, for the picker).
@@ -707,6 +743,7 @@ impl Images {
         if self.generation != generation {
             self.generation = generation;
             self.server_files.clear();
+            self.habbicon_sprites = None;
             self.loader.forget("server:");
         }
         for (key, bytes) in fetched {
@@ -748,6 +785,25 @@ impl Images {
     /// The Habbo Club marker.
     fn hc(&mut self) -> Option<egui::TextureHandle> {
         self.loader.get("embedded:hc_small", || Source::Bytes(Arc::new(HC_ICON.to_vec())))
+    }
+
+    /// The spritesheet and where habbicon `id` is on it, from the Octane client on the server.
+    fn habbicon(&mut self, id: i64) -> Option<(egui::TextureHandle, HabbiconSprite)> {
+        if self.habbicon_sprites.is_none() {
+            let key = format!("{HABBICON_KEY}habbicons.json");
+            match self.server_files.get(&key) {
+                None => {
+                    if !self.wanted.contains(&key) {
+                        self.wanted.push(key);
+                    }
+                    return None;
+                }
+                Some(bytes) => self.habbicon_sprites = Some(bytes.as_deref().map(|b| habbicon_sprites(b)).unwrap_or_default()),
+            }
+        }
+        let sprite = self.habbicon_sprites.as_ref()?.get(&id)?.clone();
+        let sheet = self.server_copy(format!("{HABBICON_KEY}habbicons_spritesheet.png"))?;
+        Some((sheet, sprite))
     }
 
     /// The picture of a chat style, from the Octane client on the server.
@@ -1016,10 +1072,17 @@ impl Ctl {
     async fn load_offers(&self, page: i64) {
         let Some((generation, session, database)) = self.session() else { return };
         let loaded = catalog_admin::load_offers(&session, &database, self.cat(), page).await;
+        let habbicons = if self.cat() == Catalogue::Normal { catalog_admin::habbicon_ids(&session, &database, page).await } else { HashMap::new() };
         self.with(generation, |s| {
             s.loading.remove(&page);
             match loaded {
                 Ok(offers) => {
+                    let mut all = (*s.habbicons).clone();
+                    for offer in &offers {
+                        all.remove(&offer.id);
+                    }
+                    all.extend(habbicons);
+                    s.habbicons = Arc::new(all);
                     s.offers.insert(page, offers);
                 }
                 Err(error) => s.status = Status { text: error.to_string(), error: true },
@@ -1160,6 +1223,39 @@ impl Ctl {
             };
         });
         self.load_chat_styles().await;
+        self.load_offers(page).await;
+    }
+
+    async fn load_sold_habbicons(&self) {
+        let Some((generation, session, database)) = self.session() else { return };
+        let sold = catalog_admin::sold_habbicons(&session, &database).await;
+        self.with(generation, |s| {
+            if let Some(picker) = s.habbicon_picker.as_mut() {
+                picker.sold = Some(sold);
+            }
+        });
+    }
+
+    async fn new_habbicon_offer(self, page: i64, habbicon: i64, name: String) {
+        let Some((generation, session, database)) = self.session() else { return };
+        let (price, order, caption) = {
+            let s = self.lock();
+            let order = s.offers.get(&page).and_then(|o| o.iter().map(|o| o.order_number).max()).unwrap_or(0) + 1;
+            (s.habbicon_picker.as_ref().map(|p| p.price).unwrap_or(s.new_price), order, s.page(page).map(|p| p.caption.clone()).unwrap_or_default())
+        };
+        self.with(generation, |s| {
+            s.busy = true;
+            s.habbicon_picker = None;
+        });
+        let result = catalog_admin::new_habbicon_offer(&session, &database, page, habbicon, &name, price, order).await;
+        self.with(generation, |s| {
+            s.busy = false;
+            s.unpublished = true;
+            s.status = match &result {
+                Ok(_) => Status { text: tf("The habbicon {name} is sold on {page}. Publish to show it in the hotel.", &[("name", &name), ("page", &caption)]), error: false },
+                Err(error) => Status { text: error.to_string(), error: true },
+            };
+        });
         self.load_offers(page).await;
     }
 
@@ -1423,6 +1519,7 @@ impl Ctl {
         let icons = aio_remote::octane::gamedata_path("icons");
         let bubbles = format!("{}/src/assets/images/chat/chatbubbles", aio_remote::octane::octane());
         let wallet = format!("{}/images/wallet", aio_remote::octane::gamedata().trim_end_matches('/'));
+        let habbicons = format!("{}/public/habbicons/default", aio_remote::octane::octane());
         // A furni icon's key starts with ICON_KEY, a chat bubble's with BUBBLE_KEY; the others are files of
         // c_images/catalogue.
         let remote = |key: &str| {
@@ -1432,6 +1529,8 @@ impl Ctl {
                 format!("{bubbles}/{file}")
             } else if let Some(file) = key.strip_prefix(WALLET_KEY) {
                 format!("{wallet}/{file}")
+            } else if let Some(file) = key.strip_prefix(HABBICON_KEY) {
+                format!("{habbicons}/{file}")
             } else {
                 format!("{folder}/{key}")
             }
@@ -1867,18 +1966,20 @@ impl View for CatalogExplorerView {
             self.images.wanted.clear();
             self.images.take_fetched(s.generation, &s.fetched);
             self.images.chat_styles = if s.cat == Catalogue::Normal { s.chat_styles.clone() } else { Arc::default() };
+            self.images.habbicons = if s.cat == Catalogue::Normal { s.habbicons.clone() } else { Arc::default() };
             editor_window(&ctx, palette, s, &mut self.images, &mut actions);
             picker_window(&ctx, palette, s, &mut self.images);
             html_window(&ctx, palette, s);
             translator_window(&ctx, palette, s, &mut actions);
             builder_window(&ctx, palette, s, &mut actions);
             chat_style_window(&ctx, palette, s, &mut self.images, &mut actions);
+            habbicon_window(&ctx, palette, s, &mut self.images, &mut actions);
             offer_change_window(&ctx, palette, s, &mut self.images, &mut actions);
             move_offers_window(&ctx, palette, s, &mut self.images, &mut actions);
             // Ctrl+C copies the offers selected in a window, Ctrl+V pastes a copy of them at the end of the page of the
             // window under the pointer. The system clipboard carries a line naming them, which is how the paste key
             // reaches the app; the paste itself takes the offers this connection copied.
-            let modal = s.editor.is_some() || s.builder.is_some() || s.move_offers.is_some() || s.offer_change.is_some() || s.chat_style_picker.is_some() || s.prompt.is_some();
+            let modal = s.editor.is_some() || s.builder.is_some() || s.move_offers.is_some() || s.offer_change.is_some() || s.chat_style_picker.is_some() || s.habbicon_picker.is_some() || s.prompt.is_some();
             if !modal && !ctx.wants_keyboard_input() {
                 let (copied, pasted) = ctx.input(|i| (i.events.iter().any(|e| matches!(e, egui::Event::Copy)), i.events.iter().any(|e| matches!(e, egui::Event::Paste(text) if text.starts_with(CLIPBOARD_MARK)))));
                 let count = if s.two { 2 } else { 1 };
@@ -2008,8 +2109,12 @@ impl View for CatalogExplorerView {
                 Action::SortOffers { ids, page, sort } => {
                     let order = {
                         let s = self.state.lock();
-                        // By the name the windows show (the furni's, the chat bubble's), as players read it.
-                        let named = |o: &Offer| offer_name(o, first_furni(o).and_then(|id| s.furni.get(&id)), &s.chat_styles);
+                        // By the name the windows show (the habbicon's, the furni's, the chat bubble's), as players read it.
+                        let sprites = self.images.habbicon_sprites.as_ref();
+                        let named = |o: &Offer| match s.habbicons.get(&o.id).and_then(|h| sprites?.get(h)) {
+                            Some(sprite) => sprite.name.clone(),
+                            None => offer_name(o, first_furni(o).and_then(|id| s.furni.get(&id)), &s.chat_styles),
+                        };
                         s.offers.get(&page).map(|offers| sorted_offers(offers, &ids, sort, named)).unwrap_or_default()
                     };
                     if self.state.lock().sample {
@@ -2036,6 +2141,14 @@ impl View for CatalogExplorerView {
                     s.chat_style_picker = Some((page, s.new_price));
                 }
                 Action::NewChatStyleOffer { page, style } => ctl.spawn(move |c| c.new_chat_style_offer(page, style)),
+                Action::OpenHabbiconPicker(page) => {
+                    {
+                        let mut s = self.state.lock();
+                        s.habbicon_picker = Some(HabbiconPicker { page, price: s.new_price, search: String::new(), sold: None });
+                    }
+                    ctl.spawn(|c| async move { c.load_sold_habbicons().await });
+                }
+                Action::NewHabbiconOffer { page, habbicon, name } => ctl.spawn(move |c| c.new_habbicon_offer(page, habbicon, name)),
                 Action::BuilderFind => ctl.spawn(|c| async move { c.builder_find().await }),
                 Action::BuilderBuild => ctl.spawn(|c| c.builder_build()),
                 Action::SearchFurni(text) => ctl.spawn(move |c| async move { c.search_furni(text).await }),
@@ -2227,14 +2340,22 @@ fn light_fields(ui: &mut egui::Ui) {
 /// on the screen's pixel grid, so the icons stay sharp at every display scale (125 %, 150 %, ...). An image larger
 /// than `room` is made smaller to fit.
 fn sharp_image(painter: &egui::Painter, texture: &egui::TextureHandle, center: egui::Pos2, room: egui::Vec2, zoom: u32) {
+    let [w, h] = texture.size().map(|v| v as f32);
+    sharp_part(painter, texture, [0.0, 0.0, w, h], center, room, zoom);
+}
+
+/// [`sharp_image`] of a part of a texture (x, y, width, height in its pixels), such as one sprite of a sheet.
+fn sharp_part(painter: &egui::Painter, texture: &egui::TextureHandle, part: [f32; 4], center: egui::Pos2, room: egui::Vec2, zoom: u32) {
     let ppp = painter.ctx().pixels_per_point();
-    let [w, h] = texture.size().map(|v| v.max(1) as f32);
+    let [tw, th] = texture.size().map(|v| v.max(1) as f32);
+    let (w, h) = (part[2].max(1.0), part[3].max(1.0));
     let fits = ((room.x * ppp) / w).min((room.y * ppp) / h);
     let factor = if fits >= 1.0 { fits.floor().clamp(1.0, zoom.max(1) as f32) } else { fits };
     let size = egui::vec2(w * factor / ppp, h * factor / ppp);
     let snap = |v: f32| (v * ppp).round() / ppp;
     let min = egui::pos2(snap(center.x - size.x / 2.0), snap(center.y - size.y / 2.0));
-    painter.image(texture.id(), egui::Rect::from_min_size(min, size), uv(), Color32::WHITE);
+    let uv = egui::Rect::from_min_size(egui::pos2(part[0] / tw, part[1] / th), egui::vec2(w / tw, h / th));
+    painter.image(texture.id(), egui::Rect::from_min_size(min, size), uv, Color32::WHITE);
 }
 
 fn uv() -> egui::Rect {
@@ -2501,7 +2622,7 @@ fn content(ui: &mut egui::Ui, ctx: &egui::Context, s: &mut State, images: &mut I
                         if catalog_admin::item_ids(&offer.item_ids).is_some_and(|ids| ids.len() > 1) {
                             painter.text(rect.left_top() + egui::vec2(4.0, 3.0), egui::Align2::LEFT_TOP, "+", egui::FontId::proportional(11.0), game::accent());
                         }
-                        let response = response.on_hover_text(offer_name(offer, furni.as_ref(), &images.chat_styles));
+                        let response = response.on_hover_text(shown_name(images, offer, furni.as_ref()));
                         let bundle: Vec<i64> = catalog_admin::item_ids(&offer.item_ids).unwrap_or_default();
                         response.context_menu(|ui| {
                             if ui.button(t("Edit offer (catalog_items) ...")).clicked() {
@@ -2624,6 +2745,7 @@ fn content(ui: &mut egui::Ui, ctx: &egui::Context, s: &mut State, images: &mut I
         }
         let paste = paste_ids(s).filter(|_| !is_front_page(&page));
         let chat_style = s.cat == Catalogue::Normal && !s.sample;
+        let habbicons = habbicon_offers(s, page_id);
         if paste.is_some() || chat_style {
             area_response.context_menu(|ui| {
                 if let Some(ids) = &paste {
@@ -2634,6 +2756,34 @@ fn content(ui: &mut egui::Ui, ctx: &egui::Context, s: &mut State, images: &mut I
                 }
                 if chat_style && ui.button(t("New chat style offer ...")).clicked() {
                     actions.push(Action::OpenChatStylePicker(page_id));
+                    ui.close_menu();
+                }
+                if chat_style && ui.button(t("New habbicon offer ...")).clicked() {
+                    actions.push(Action::OpenHabbiconPicker(page_id));
+                    ui.close_menu();
+                }
+                if chat_style && !habbicons.is_empty() && ui.button(tf("Change price, amount and HC of the {count} habbicon offers ...", &[("count", &habbicons.len().to_string())])).clicked() {
+                    actions.push(Action::OpenOfferChange { ids: habbicons.clone(), page: page_id });
+                    ui.close_menu();
+                }
+                if !habbicons.is_empty() && ui.button(tf("Move the {count} habbicon offers to another page ...", &[("count", &habbicons.len().to_string())])).clicked() {
+                    actions.push(Action::OpenMoveOffers { ids: habbicons.clone(), page: page_id, copy: false });
+                    ui.close_menu();
+                }
+                if !habbicons.is_empty() && ui.button(tf("Copy the {count} habbicon offers to a page ...", &[("count", &habbicons.len().to_string())])).clicked() {
+                    actions.push(Action::OpenMoveOffers { ids: habbicons.clone(), page: page_id, copy: true });
+                    ui.close_menu();
+                }
+                if habbicons.len() > 1 {
+                    for (label, sort) in habbicon_sorts(habbicons.len()) {
+                        if ui.button(label).clicked() {
+                            actions.push(Action::SortOffers { ids: habbicons.clone(), page: page_id, sort });
+                            ui.close_menu();
+                        }
+                    }
+                }
+                if chat_style && !habbicons.is_empty() && ui.button(tf("Delete the {count} habbicon offers ...", &[("count", &habbicons.len().to_string())])).clicked() {
+                    actions.push(Action::DeleteOffers { ids: habbicons.clone(), page: page_id });
                     ui.close_menu();
                 }
             });
@@ -2763,6 +2913,8 @@ fn editor_window(ctx: &egui::Context, palette: &Palette, s: &mut State, images: 
         let style = (editor.table == "catalog_items")
             .then(|| Offer { id: editor.id, catalog_name: offer_name.clone().unwrap_or_default(), item_ids: value("item_ids").unwrap_or_default(), ..Offer::default() })
             .and_then(|offer| chat_style(&offer, &images.chat_styles));
+        // An offer that sells a habbicon (habbicon_id as typed) shows it.
+        let habbicon = (editor.table == "catalog_items").then(|| value("habbicon_id")).flatten().and_then(|v| v.trim().parse::<i64>().ok()).filter(|h| *h > 0);
         ui.horizontal(|ui| {
             // A bubble is wide: twice its size needs a wider box.
             let (rect, _) = ui.allocate_exact_size(egui::vec2(if style.is_some() { 140.0 } else { 72.0 }, 72.0), Sense::hover());
@@ -2771,6 +2923,13 @@ fn editor_window(ctx: &egui::Context, palette: &Palette, s: &mut State, images: 
                 let icon = value("icon_image").and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(0);
                 if let Some(texture) = images.page(ctx, icon) {
                     sharp_image(ui.painter(), &texture, rect.center(), rect.size() - egui::vec2(8.0, 8.0), 2);
+                }
+            } else if let Some(id) = habbicon {
+                match images.habbicon(id) {
+                    Some((sheet, sprite)) => sharp_part(ui.painter(), &sheet, sprite.rect, rect.center(), rect.size() - egui::vec2(8.0, 8.0), 2),
+                    None => {
+                        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, format!("#{id}"), egui::FontId::proportional(15.0), game::MUTED);
+                    }
                 }
             } else if let Some(style) = style {
                 let offer = Offer { catalog_name: format!("chat_style_{style}"), ..Offer::default() };
@@ -2795,6 +2954,10 @@ fn editor_window(ctx: &egui::Context, palette: &Palette, s: &mut State, images: 
                     if let Some(style) = style {
                         let name = images.chat_styles.name(style).unwrap_or_else(|| format!("#{style}"));
                         about = format!("{about} · {} · {}", tf("Chat bubble {name}", &[("name", &name)]), tf("chat style {number}", &[("number", &style.to_string())]));
+                    }
+                    if let Some(id) = habbicon {
+                        let name = images.habbicon_sprites.as_ref().and_then(|s| s.get(&id)).map(|s| s.name.clone()).unwrap_or_default();
+                        about = format!("{about} · {}", tf("Habbicon {name} #{id}", &[("name", &name), ("id", &id.to_string())]));
                     }
                     ui.label(RichText::new(about).size(12.0).color(palette.muted));
                     if s.cat == Catalogue::Normal {
@@ -3394,6 +3557,19 @@ fn page_menu(ui: &mut egui::Ui, s: &State, id: i64, on_bar: bool, actions: &mut 
     pick(ui, t("Build page from a furni line ..."), Action::OpenBuilder(id));
     if s.cat == Catalogue::Normal && !s.sample {
         pick(ui, t("New chat style offer ..."), Action::OpenChatStylePicker(id));
+        pick(ui, t("New habbicon offer ..."), Action::OpenHabbiconPicker(id));
+        let habbicons = habbicon_offers(s, id);
+        if !habbicons.is_empty() {
+            pick(ui, &tf("Change price, amount and HC of the {count} habbicon offers ...", &[("count", &habbicons.len().to_string())]), Action::OpenOfferChange { ids: habbicons.clone(), page: id });
+            pick(ui, &tf("Move the {count} habbicon offers to another page ...", &[("count", &habbicons.len().to_string())]), Action::OpenMoveOffers { ids: habbicons.clone(), page: id, copy: false });
+            pick(ui, &tf("Copy the {count} habbicon offers to a page ...", &[("count", &habbicons.len().to_string())]), Action::OpenMoveOffers { ids: habbicons.clone(), page: id, copy: true });
+            if habbicons.len() > 1 {
+                for (label, sort) in habbicon_sorts(habbicons.len()) {
+                    pick(ui, &label, Action::SortOffers { ids: habbicons.clone(), page: id, sort });
+                }
+            }
+            pick(ui, &tf("Delete the {count} habbicon offers ...", &[("count", &habbicons.len().to_string())]), Action::DeleteOffers { ids: habbicons, page: id });
+        }
     }
     if on_bar && s.offers.get(&id).is_some_and(|o| o.len() > 1) {
         pick(ui, t("Sort the furni by name"), Action::SortByName(id));
@@ -3668,6 +3844,116 @@ fn chat_style_window(ctx: &egui::Context, palette: &Palette, s: &mut State, imag
     }
 }
 
+/// The menu entries that sort a page's habbicon offers by their habbicon's name or by price, in the places they have.
+fn habbicon_sorts(count: usize) -> [(String, OfferSort); 4] {
+    let count = count.to_string();
+    [
+        (tf("Sort the {count} habbicon offers by name, A to Z", &[("count", &count)]), OfferSort::NameUp),
+        (tf("Sort the {count} habbicon offers by name, Z to A", &[("count", &count)]), OfferSort::NameDown),
+        (tf("Sort the {count} habbicon offers by price, cheapest first", &[("count", &count)]), OfferSort::Cheapest),
+        (tf("Sort the {count} habbicon offers by price, most expensive first", &[("count", &count)]), OfferSort::Dearest),
+    ]
+}
+
+/// The offers of a page that sell a habbicon, in the page's order.
+fn habbicon_offers(s: &State, page: i64) -> Vec<i64> {
+    s.offers.get(&page).map(|o| o.iter().map(|o| o.id).filter(|id| s.habbicons.contains_key(id)).collect()).unwrap_or_default()
+}
+
+/// The habbicon picker of a page: the price, a search, and the hotel's habbicons.
+#[derive(Debug, Clone, PartialEq)]
+struct HabbiconPicker {
+    page: i64,
+    price: (i64, i64, i64),
+    search: String,
+    /// habbicon_id -> the offer that sells it, once read.
+    sold: Option<HashMap<i64, i64>>,
+}
+
+/// The habbicons of habbicons.json that match the search (name or id), by id.
+fn habbicon_choices(sprites: &HashMap<i64, HabbiconSprite>, search: &str) -> Vec<(i64, HabbiconSprite)> {
+    let search = search.trim().to_lowercase();
+    let mut list: Vec<(i64, HabbiconSprite)> = sprites
+        .iter()
+        .filter(|(id, s)| search.is_empty() || s.name.to_lowercase().contains(&search) || id.to_string() == search)
+        .map(|(id, s)| (*id, s.clone()))
+        .collect();
+    list.sort_by_key(|(id, _)| *id);
+    list
+}
+
+/// The habbicons a new offer on the page can sell, from the Octane client's habbicons.json: a click adds the offer
+/// (named after the habbicon, item_ids 0). One another offer sells already is marked; it can be sold twice.
+fn habbicon_window(ctx: &egui::Context, palette: &Palette, s: &mut State, images: &mut Images, actions: &mut Vec<Action>) {
+    let Some(page) = s.habbicon_picker.as_ref().map(|p| p.page) else { return };
+    let caption = s.page(page).map(|p| p.caption.clone()).unwrap_or_default();
+    let busy = s.busy;
+    // Asks for habbicons.json while it has not come.
+    let _ = images.habbicon(0);
+    let sprites = images.habbicon_sprites.clone();
+    let Some(picker) = s.habbicon_picker.as_mut() else { return };
+    let mut close = false;
+    egui::Modal::new(egui::Id::new("catalog-habbicon-picker")).frame(widgets::card_frame(palette).inner_margin(egui::Margin::symmetric(22, 18))).show(ctx, |ui| {
+        ui.set_width(640.0);
+        ui.label(RichText::new(t("New habbicon offer")).size(17.0).strong());
+        ui.label(RichText::new(tf("An offer on {page} that sells the habbicon you click (habbicon_id, item_ids 0, no furni), named after it.", &[("page", &caption)])).size(12.0).color(palette.muted));
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label(t("Credits"));
+            ui.add(egui::DragValue::new(&mut picker.price.0).range(0..=1_000_000_000));
+            ui.label(t("Points"));
+            ui.add(egui::DragValue::new(&mut picker.price.1).range(0..=1_000_000_000));
+            ui.label(t("Points type"));
+            ui.add(egui::DragValue::new(&mut picker.price.2).range(0..=1000));
+        });
+        ui.add(egui::TextEdit::singleline(&mut picker.search).hint_text(RichText::new(t("Find a habbicon by name or id")).italics()).desired_width(260.0));
+        ui.add_space(8.0);
+        egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
+            let Some(sprites) = &sprites else {
+                ui.label(RichText::new(t("Reading habbicons.json from the Octane client on the server ...")).color(palette.muted));
+                return;
+            };
+            let choices = habbicon_choices(sprites, &picker.search);
+            if choices.is_empty() {
+                ui.label(RichText::new(t("No habbicon matches.")).color(palette.muted));
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                for (id, sprite) in choices {
+                    let (rect, response) = ui.allocate_exact_size(egui::vec2(96.0, 74.0), Sense::click());
+                    let sold = picker.sold.as_ref().and_then(|m| m.get(&id)).copied();
+                    let painter = ui.painter();
+                    painter.rect_filled(rect, CornerRadius::same(6), if response.hovered() { game::tile_selected() } else { game::TILE });
+                    painter.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0_f32, game::TILE_EDGE), egui::StrokeKind::Inside);
+                    let icon = egui::Rect::from_min_size(rect.left_top() + egui::vec2(4.0, 4.0), egui::vec2(rect.width() - 8.0, 46.0));
+                    if let Some((sheet, _)) = images.habbicon(id) {
+                        sharp_part(painter, &sheet, sprite.rect, icon.center(), icon.size(), 1);
+                    }
+                    let label = match sold {
+                        Some(offer) => tf("offer {id}", &[("id", &offer.to_string())]),
+                        None => sprite.name.clone(),
+                    };
+                    painter.text(egui::pos2(rect.center().x, rect.bottom() - 12.0), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(10.5), game::MUTED);
+                    let hover = match sold {
+                        Some(offer) => tf("{name} (habbicon {id}) is sold by offer {offer} already; a click adds another offer.", &[("name", &sprite.name), ("id", &id.to_string()), ("offer", &offer.to_string())]),
+                        None => tf("{name}: habbicon {id}", &[("name", &sprite.name), ("id", &id.to_string())]),
+                    };
+                    if response.on_hover_text(hover).clicked() && !busy {
+                        actions.push(Action::NewHabbiconOffer { page, habbicon: id, name: sprite.name.clone() });
+                    }
+                }
+            });
+        });
+        ui.add_space(10.0);
+        if ui.add(widgets::secondary_button(t("Close"))).clicked() {
+            close = true;
+        }
+    });
+    if close {
+        s.habbicon_picker = None;
+    }
+}
+
 /// The page builder: a new page under the chosen one with an offer for every floor and wall furni of a furni line
 /// (class names that start with the prefix), at one price.
 fn builder_window(ctx: &egui::Context, palette: &Palette, s: &mut State, actions: &mut Vec<Action>) {
@@ -3767,6 +4053,15 @@ fn select(pane: &mut Pane, offers: &[Offer], id: i64, ctx: &egui::Context) {
 /// The furni's icon centred in `rect` (at its own size, or smaller to fit), or its initials while there is none. A
 /// chat style offer shows its bubble, or its style number while there is none.
 fn draw_furni(painter: &egui::Painter, ctx: &egui::Context, images: &mut Images, furni: Option<&Furni>, offer: &Offer, rect: egui::Rect, zoom: u32) {
+    if let Some(id) = images.habbicons.get(&offer.id).copied() {
+        match images.habbicon(id) {
+            Some((sheet, sprite)) => sharp_part(painter, &sheet, sprite.rect, rect.center(), rect.size(), zoom),
+            None => {
+                painter.text(rect.center(), egui::Align2::CENTER_CENTER, format!("#{id}"), egui::FontId::proportional(15.0), game::MUTED);
+            }
+        }
+        return;
+    }
     if let Some(style) = chat_style(offer, &images.chat_styles) {
         match images.bubble(style) {
             // Twice what a furni may grow to: a bubble is small; the room it has still limits it.
@@ -3792,6 +4087,17 @@ fn offer_name(offer: &Offer, furni: Option<&Furni>, styles: &ChatStyles) -> Stri
     match chat_style(offer, styles) {
         Some(style) => tf("Chat bubble {name}", &[("name", &styles.name(style).unwrap_or_else(|| format!("#{style}")))]),
         None => furni.map(|f| f.public_name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| offer.catalog_name.clone()),
+    }
+}
+
+/// The name the tooltip and the info box give an offer: its habbicon's (Habbicon duck_happy #29), else [`offer_name`].
+fn shown_name(images: &Images, offer: &Offer, furni: Option<&Furni>) -> String {
+    match images.habbicons.get(&offer.id).copied() {
+        Some(id) => {
+            let sprite = images.habbicon_sprites.as_ref().and_then(|s| s.get(&id)).map(|s| s.name.clone()).unwrap_or_default();
+            tf("Habbicon {name} #{id}", &[("name", &sprite), ("id", &id.to_string())])
+        }
+        None => offer_name(offer, furni, &images.chat_styles),
     }
 }
 
@@ -3901,7 +4207,7 @@ fn info_box(ui: &mut egui::Ui, ctx: &egui::Context, s: &State, images: &mut Imag
     painter.rect_filled(preview, CornerRadius::same(6), game::page_bar());
     draw_furni(painter, ctx, images, furni, offer, preview.shrink(6.0), 2);
     let x = preview.right() + 12.0;
-    let name = offer_name(offer, furni, &images.chat_styles);
+    let name = shown_name(images, offer, furni);
     painter.text(egui::pos2(x, rect.top() + 12.0), egui::Align2::LEFT_TOP, name, egui::FontId::proportional(15.0), game::TEXT);
     let mut facts = vec![offer.catalog_name.clone(), format!("{} {}", t("offer"), offer.id)];
     if let Some(style) = style {
@@ -4328,6 +4634,34 @@ mod tests {
         s.keep_fetched("gone.png".into(), fetch_outcome(Err(aio_remote::server::NoSuchFile("no such file".into()).into())), now);
         s.keep_fetched("huge.png".into(), fetch_outcome(Ok(None)), now);
         assert!(!s.may_fetch("gone.png", now + FETCH_RETRY) && !s.may_fetch("huge.png", now + FETCH_RETRY));
+    }
+
+    #[test]
+    fn a_page_lists_its_habbicon_offers_in_order() {
+        let mut s = State::default();
+        s.offers.insert(4, [3, 1, 2, 7].map(|id| Offer { id, page_id: 4, ..Offer::default() }).to_vec());
+        s.habbicons = Arc::new(HashMap::from([(2, 29), (3, 70), (9, 28)]));
+        assert_eq!(habbicon_offers(&s, 4), [3, 2]);
+        assert!(habbicon_offers(&s, 5).is_empty());
+    }
+
+    #[test]
+    fn the_habbicon_picker_finds_by_name_or_id() {
+        let sprite = |name: &str| HabbiconSprite { name: name.into(), rect: [0.0, 0.0, 42.0, 42.0] };
+        let sprites = HashMap::from([(29, sprite("duck_happy")), (28, sprite("duck_duck")), (70, sprite("toast_flustered"))]);
+        let ids = |search: &str| habbicon_choices(&sprites, search).into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+        assert_eq!(ids(""), [28, 29, 70]);
+        assert_eq!(ids("DUCK"), [28, 29]);
+        assert_eq!(ids("70"), [70]);
+    }
+
+    #[test]
+    fn habbicons_json_maps_each_id_to_its_sprite() {
+        let json = br#"{"habbicons":[{"x":42,"y":84,"id":29,"name":"duck_happy","dir":-1,"width":42,"height":40},{"id":"bad"}],"collectionIcons":[]}"#;
+        let sprites = habbicon_sprites(json);
+        assert_eq!(sprites.len(), 1);
+        assert_eq!(sprites[&29], HabbiconSprite { name: "duck_happy".into(), rect: [42.0, 84.0, 42.0, 40.0] });
+        assert!(habbicon_sprites(b"not json").is_empty());
     }
 
     #[test]

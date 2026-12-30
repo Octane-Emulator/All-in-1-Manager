@@ -624,6 +624,13 @@ pub async fn load_offers(session: &SqlSession, database: &str, cat: Catalogue, p
     Ok(rows.iter().map(|row| offer_from_row(row)).collect())
 }
 
+/// The habbicons the offers of a page sell: offer id -> habbicon_id (above 0). Empty where catalog_items has no
+/// habbicon_id column (a database from before habbicons), as the emulator then sells none.
+pub async fn habbicon_ids(session: &SqlSession, database: &str, page_id: i64) -> std::collections::HashMap<i64, i64> {
+    let sql = format!("SELECT id, habbicon_id FROM {} WHERE page_id = ? AND habbicon_id > 0", Catalogue::Normal.items(database));
+    session.select(&sql, vec![SqlValue::Int(page_id)]).await.unwrap_or_default().iter().map(|row| (int(row.first()), int(row.get(1)))).collect()
+}
+
 /// A row of chat_bubbles: a chat style, its name and the offer (catalog_items id) that sells it, 0 when none.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ChatBubble {
@@ -686,6 +693,20 @@ async fn chat_style_links(session: &SqlSession, database: &str, cat: Catalogue, 
     links
 }
 
+/// The habbicons these offers sell: (offer id, habbicon_id). Empty without the column.
+async fn habbicon_links(session: &SqlSession, database: &str, cat: Catalogue, offers: &[i64]) -> Vec<(i64, i64)> {
+    if cat != Catalogue::Normal {
+        return Vec::new();
+    }
+    let mut links = Vec::new();
+    for chunk in offers.chunks(500) {
+        let sql = format!("SELECT id, habbicon_id FROM {} WHERE habbicon_id > 0 AND id IN ({})", cat.items(database), vec!["?"; chunk.len()].join(", "));
+        let Ok(rows) = session.select(&sql, chunk.iter().map(|id| SqlValue::Int(*id)).collect()).await else { return Vec::new() };
+        links.extend(rows.iter().map(|row| (int(row.first()), int(row.get(1)))));
+    }
+    links
+}
+
 /// The statements that clear the links of deleted offers: one per chat_bubbles row, so each changes one row.
 fn unlink_statements(database: &str, links: &[(i64, u32)]) -> Vec<(String, Vec<SqlValue>)> {
     let sql = format!("UPDATE {}.chat_bubbles SET catalog_item_id = 0 WHERE `type` = ? AND catalog_item_id = ?", quote(database));
@@ -721,6 +742,46 @@ pub async fn new_chat_style_offer(
     let link = vec![SqlValue::Int(style.into()), SqlValue::Text(name.to_string()), SqlValue::Int(overridable.into()), SqlValue::Int(talking.into()), SqlValue::Int(id)];
     if let Err(error) = session.execute(&[(link_chat_style_sql(database), link)]).await {
         anyhow::bail!("Offer {id} was added, but chat_bubbles could not be pointed at it: {error}");
+    }
+    Ok(id)
+}
+
+/// The habbicons the catalogue sells already: habbicon_id -> the offer that sells it. Empty without the column.
+pub async fn sold_habbicons(session: &SqlSession, database: &str) -> std::collections::HashMap<i64, i64> {
+    let sql = format!("SELECT habbicon_id, id FROM {} WHERE habbicon_id > 0 ORDER BY id", Catalogue::Normal.items(database));
+    let rows = session.select(&sql, Vec::new()).await.unwrap_or_default();
+    let mut sold = std::collections::HashMap::new();
+    for row in &rows {
+        sold.entry(int(row.first())).or_insert(int(row.get(1)));
+    }
+    sold
+}
+
+/// Points an offer at the habbicon it sells.
+pub fn set_habbicon_sql(database: &str) -> String {
+    format!("UPDATE {} SET habbicon_id = ? WHERE id = ?", Catalogue::Normal.items(database))
+}
+
+/// A new offer on the page that sells habbicon `habbicon` (named `name`): item_ids 0, no furni, at the end of the
+/// page. Returns the offer's id. When habbicon_id cannot be set (no such column) the offer is taken out again.
+pub async fn new_habbicon_offer(session: &SqlSession, database: &str, page: i64, habbicon: i64, name: &str, (credits, points, points_type): (i64, i64, i64), order: i64) -> Result<i64> {
+    let offer = Offer {
+        page_id: page,
+        catalog_name: name.to_string(),
+        item_ids: "0".into(),
+        cost_credits: credits,
+        cost_points: points,
+        points_type,
+        amount: 1,
+        order_number: order,
+        offer_id: -1,
+        have_offer: true,
+        ..Offer::default()
+    };
+    let id = save_offer(session, database, Catalogue::Normal, &offer).await?;
+    if let Err(error) = session.execute(&[(set_habbicon_sql(database), vec![SqlValue::Int(habbicon), SqlValue::Int(id)])]).await {
+        let _ = session.execute(&[(format!("DELETE FROM {} WHERE id = ?", Catalogue::Normal.items(database)), vec![SqlValue::Int(id)])]).await;
+        anyhow::bail!("catalog_items has no habbicon_id this emulator sells habbicons by: {error}");
     }
     Ok(id)
 }
@@ -768,6 +829,7 @@ pub async fn delete_page(session: &SqlSession, database: &str, cat: Catalogue, i
     let links = chat_style_links(session, database, cat, &offers).await;
     let mut snapshot = snapshot_of(session, database, cat, &[id], &offers).await;
     journal::mark_chat_styles(&mut snapshot, &links);
+    journal::mark_habbicons(&mut snapshot, &habbicon_links(session, database, cat, &offers).await);
     let mut statements = vec![
         (format!("DELETE FROM {} WHERE page_id = ?", cat.items(database)), vec![SqlValue::Int(id)]),
         (format!("DELETE FROM {} WHERE id = ?", cat.pages(database)), vec![SqlValue::Int(id)]),
@@ -891,7 +953,8 @@ pub fn row_problem_of(table: &str, id: i64, row: &[(String, Option<String>)], pa
             let no_furni = sells_no_furni
                 || get("catalog_name").is_some_and(|n| n.trim().to_ascii_lowercase().strip_prefix("chat_style_").is_some_and(|s| s.parse::<u32>().is_ok()))
                 || number("habbicon_id").is_some_and(|h| h > 0);
-            let ids_wrong = |ids: &str| item_ids(ids).is_none() && !(no_furni && ids.trim().is_empty());
+            // Without furni item_ids is empty, or 0 as the emulator writes it.
+            let ids_wrong = |ids: &str| item_ids(ids).is_none() && !(no_furni && matches!(ids.trim(), "" | "0"));
             if get("item_ids").is_some_and(|ids| ids_wrong(&ids)) {
                 return Some(RowProblem::OfferItemIds);
             }
@@ -1556,6 +1619,7 @@ pub async fn delete_offers(session: &SqlSession, database: &str, cat: Catalogue,
     statements.extend(unlink_statements(database, &links));
     let mut snapshot = snapshot_of(session, database, cat, &[], ids).await;
     journal::mark_chat_styles(&mut snapshot, &links);
+    journal::mark_habbicons(&mut snapshot, &habbicon_links(session, database, cat, ids).await);
     let changed = session.execute(&statements).await?.0.saturating_sub(links.len() as u64);
     record(session, database, &format!("Deleted {} offers", ids.len()), snapshot).await;
     Ok(changed)
@@ -1988,11 +2052,18 @@ pub async fn place_offers(session: &SqlSession, database: &str, cat: Catalogue, 
     // In the order they were dragged.
     let dragged: Vec<Offer> = ids.iter().filter_map(|id| dragged.iter().find(|o| o.id == *id).cloned()).collect();
     let mut inserted = Vec::new();
+    // A copy of a habbicon offer sells the same habbicon.
+    let habbicons = if copy { habbicon_links(session, database, cat, ids).await } else { Vec::new() };
     let placed: Vec<i64> = if copy {
         for offer in &dragged {
             let copy = copy_of(offer, page_id);
             match save_offer_quietly(session, database, cat, &copy).await {
-                Ok(id) => inserted.push(id),
+                Ok(id) => {
+                    inserted.push(id);
+                    if let Some((_, habbicon)) = habbicons.iter().find(|(o, _)| *o == offer.id) {
+                        let _ = session.execute(&[(set_habbicon_sql(database), vec![SqlValue::Int(*habbicon), SqlValue::Int(id)])]).await;
+                    }
+                }
                 Err(error) => {
                     let _ = session.execute(&undo_statements(database, cat, &PlaceUndo { inserted, ..PlaceUndo::default() })).await;
                     return Err(error);
@@ -2943,6 +3014,8 @@ mod tests {
         assert_eq!(row_problem("catalog_items", 9, &offer(&[("item_ids", "")]), &pages), Some(RowProblem::OfferItemIds));
         assert_eq!(row_problem("catalog_items", 9, &offer(&[("item_ids", ""), ("catalog_name", "chat_style_1000")]), &pages), None);
         assert_eq!(row_problem("catalog_items", 9, &offer(&[("item_ids", ""), ("habbicon_id", "12")]), &pages), None);
+        assert_eq!(row_problem("catalog_items", 9, &offer(&[("item_ids", "0"), ("habbicon_id", "70")]), &pages), None);
+        assert_eq!(row_problem("catalog_items", 9, &offer(&[("item_ids", "0"), ("habbicon_id", "0")]), &pages), Some(RowProblem::OfferItemIds));
         assert_eq!(row_problem_of("catalog_items", 9, &offer(&[("item_ids", ""), ("catalog_name", "Bats bubble")]), &pages, true), None);
         assert_eq!(row_problem("catalog_items", 9, &offer(&[("item_ids", "x"), ("catalog_name", "chat_style_5")]), &pages), Some(RowProblem::OfferItemIds));
         assert_eq!(row_problem("catalog_items", 9, &offer(&[("amount", "0")]), &pages), Some(RowProblem::OfferAmount(0)));
