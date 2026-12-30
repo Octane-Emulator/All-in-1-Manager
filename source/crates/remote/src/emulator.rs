@@ -36,6 +36,13 @@ pub const PROGRAM: &str = "octane-emulator";
 /// The folder beside the program with its schema contract (`contract.json`) and its migrations' table statements
 /// (`statements.sql`), read by the health check's schema comparison.
 pub const SCHEMA_FOLDER: &str = "schema";
+/// RAM and swap (MB) a dev build of Octane-Emulator is given at least: a server with less gets [`SWAP_FILE`].
+pub const BUILD_MEMORY_MB: &str = "6144";
+/// The swap file a dev build makes on a server with too little memory, kept and switched on at boot.
+pub const SWAP_FILE: &str = "/swapfile-all-in-1";
+/// The folder beside the program with the hotel images of its version (`Assets/` of Octane-Emulator), the source of
+/// [`crate::emulator_assets`] on the server.
+pub const ASSETS_FOLDER: &str = "Assets";
 pub const SOURCE_FILE: &str = "octane-emulator.source";
 /// The branch that is built on the server; any other choice takes the release.
 pub const DEV_BRANCH: &str = "dev";
@@ -599,17 +606,31 @@ keep_schema() {
   echo "$2" > "$s/source"
   echo "  $s: the schema contract of $2"
 }
+# The hotel images of this version (Assets/ of Octane-Emulator), for Deploy Assets and the Octane step: copied into
+# gamedata where a file is missing. Without them the manager's own Assets copy is used.
+keep_assets() {
+  a="$d/{{AssetsFolder}}"
+  if [ ! -d "$1/Assets" ]; then echo "  (no Assets folder in $2: the manager's own copy of the images is used)"; return 0; fi
+  rm -rf "${a:?}.new"
+  cp -a "$1/Assets" "$a.new"
+  chown -R {{Account}}:www-data "$a.new"
+  rm -rf "${a:?}"
+  mv "$a.new" "$a"
+  echo "  $a: the hotel images of $2 ($(find "$a" -type f | wc -l) files)"
+}
 # The release's source holds them: only those files are unpacked.
 release_schema() {
   [ "$(cat "$d/{{SchemaFolder}}/source" 2>/dev/null)" != "release $tag" ] || return 0
-  echo "> The schema contract of $tag"
+  echo "> The schema contract and hotel images of $tag"
   if ! download "https://github.com/{{Releases}}/archive/refs/tags/$tag.tar.gz" "$work/source.tar.gz"; then
-    echo "  (could not download the source of $tag: the health check does not compare the database)"
+    echo "  (could not download the source of $tag: the health check does not compare the database, and the manager's own images are used)"
     return 0
   fi
   mkdir -p "$work/source"
+  # A pattern the source does not have (an older release without Assets/) only makes tar complain.
   tar -xzf "$work/source.tar.gz" -C "$work/source" --strip-components=1 --wildcards \
-    '*/database/emulator/contract.json' '*/database/emulator/migrations/*' 2>/dev/null || true
+    '*/database/emulator/contract.json' '*/database/emulator/migrations/*' '*/Assets/*' 2>/dev/null || true
+  keep_assets "$work/source" "release $tag"
   keep_schema "$work/source/database/emulator" "release $tag"
 }
 command -v curl >/dev/null 2>&1 || { apt_update; apt-get install -y curl ca-certificates; }
@@ -659,6 +680,18 @@ keep_schema() {
   echo "$2" > "$s/source"
   echo "  $s: the schema contract of $2"
 }
+# The hotel images of this version (Assets/ of Octane-Emulator), for Deploy Assets and the Octane step: copied into
+# gamedata where a file is missing. Without them the manager's own Assets copy is used.
+keep_assets() {
+  a="$d/{{AssetsFolder}}"
+  if [ ! -d "$1/Assets" ]; then echo "  (no Assets folder in $2: the manager's own copy of the images is used)"; return 0; fi
+  rm -rf "${a:?}.new"
+  cp -a "$1/Assets" "$a.new"
+  chown -R {{Account}}:www-data "$a.new"
+  rm -rf "${a:?}"
+  mv "$a.new" "$a"
+  echo "  $a: the hotel images of $2 ($(find "$a" -type f | wc -l) files)"
+}
 
 echo "> Build tools (build-essential, pkg-config, git)"
 missing=
@@ -684,10 +717,45 @@ commit=$(git -C "$src" rev-parse --short HEAD)
 echo "  at $commit"
 if [ -x "$d/{{Program}}" ] && [ "$(head -1 "$d/{{SourceFile}}" 2>/dev/null)" = "dev $commit" ]; then
   echo "  $d/{{Program}} is built from $commit already"
-  [ "$(cat "$d/{{SchemaFolder}}/source" 2>/dev/null)" = "dev $commit" ] || keep_schema "$src/database/emulator" "dev $commit"
+  [ "$(cat "$d/{{SchemaFolder}}/source" 2>/dev/null)" = "dev $commit" ] || { keep_assets "$src" "dev $commit"; keep_schema "$src/database/emulator" "dev $commit"; }
   echo "VERSION=dev $commit"
   echo "CHANGED=no"
   exit 0
+fi
+# The release build links in one go (codegen-units 1, thin LTO) and needs a few GB: a server with less memory and swap
+# than {{BuildMemory}} MB gets a swap file, kept for later builds, and builds with fewer jobs at a time.
+mem=$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo)
+swap=$(awk '/^SwapTotal:/ {print int($2 / 1024)}' /proc/meminfo)
+echo "> Memory: ${mem} MB, swap ${swap} MB"
+if [ $((mem + swap)) -lt {{BuildMemory}} ]; then
+  sf={{SwapFile}}
+  if [ -f "$sf" ] && ! grep -q "^$sf " /proc/swaps; then
+    swapon "$sf" 2>/dev/null && echo "  $sf switched on again"
+  fi
+  swap=$(awk '/^SwapTotal:/ {print int($2 / 1024)}' /proc/meminfo)
+  short=$(( {{BuildMemory}} - mem - swap ))
+  if [ $short -gt 0 ] && [ ! -f "$sf" ]; then
+    gb=$(( (short + 1023) / 1024 ))
+    free=$(df -Pm "$(dirname "$sf")" | awk 'NR == 2 {print $4}')
+    if [ "${free:-0}" -lt $(( gb * 1024 + 4096 )) ]; then
+      echo "  Not enough disk for a ${gb} GB swap file (${free} MB free): the build may run out of memory."
+    else
+      echo "  Making a ${gb} GB swap file $sf (kept, and switched on at boot)"
+      fallocate -l "${gb}G" "$sf" 2>/dev/null || dd if=/dev/zero of="$sf" bs=1M count=$(( gb * 1024 )) status=none
+      chmod 600 "$sf"
+      if mkswap "$sf" >/dev/null && swapon "$sf"; then
+        grep -q "^$sf " /etc/fstab || echo "$sf none swap sw 0 0" >> /etc/fstab
+      else
+        rm -f "$sf"
+        echo "  This server does not allow swap (a container?): the build may run out of memory."
+      fi
+    fi
+  fi
+  # Fewer jobs at a time: each one holds its own memory.
+  jobs=$(( mem / 2048 ))
+  [ $jobs -ge 1 ] || jobs=1
+  export CARGO_BUILD_JOBS=$jobs
+  echo "  building with $jobs job(s) at a time"
 fi
 cd "$src"
 echo "> cargo build --release (the first build takes 10 minutes or more)"
@@ -713,6 +781,7 @@ install -m 0640 -o {{Account}} -g www-data example/config.ini "$d/config.example
 echo "dev $commit" > "$d/{{SourceFile}}"
 chown {{Account}}:www-data "$d/{{SourceFile}}"
 echo "  built in $(( ($(date +%s) - start) / 60 )) min: $d/{{Program}}"
+keep_assets "$src" "dev $commit"
 keep_schema "$src/database/emulator" "dev $commit"
 echo "VERSION=dev $commit"
 echo "CHANGED=yes""#;
@@ -743,6 +812,7 @@ pub async fn install_in(server: &dyn Server, source: EmulatorSource, directory: 
         &[
             ("Directory", directory),
             ("SchemaFolder", SCHEMA_FOLDER),
+            ("AssetsFolder", ASSETS_FOLDER),
             ("Source", &source_directory()),
             ("Account", &account()),
             ("Releases", OCTANE_EMULATOR),
@@ -750,6 +820,8 @@ pub async fn install_in(server: &dyn Server, source: EmulatorSource, directory: 
             ("Program", PROGRAM),
             ("SourceFile", SOURCE_FILE),
             ("Branch", DEV_BRANCH),
+            ("BuildMemory", BUILD_MEMORY_MB),
+            ("SwapFile", SWAP_FILE),
         ],
     );
     let values = script::run_capturing(server, &script::with_prelude(&body), log, failed, &["VERSION", "CHANGED"], None).await?;
@@ -778,6 +850,11 @@ else
   [ -f "$base" ] || fail "There is no config.example.ini in $d."
   echo "> Writing $d/config.ini from config.example.ini"
 fi
+# Atom CMS sends no RCON secret (its Arcturus RCON service has none), so the emulator would refuse it everything.
+if [ -f {{AtomCms}}/artisan ] && grep -q '^?rcon\.secret=' "$work/overrides"; then
+  sed -i '/^?rcon\.secret=/d' "$work/overrides"
+  echo "  No rcon.secret: Atom CMS on this server sends none, and the emulator would refuse its RCON. RCON stays on 127.0.0.1."
+fi
 # key=value replaces the line of that key, or else the commented-out one of the example (#key=...); ?key=value only an
 # empty or change-me value. What is left is added at the end. The file is read twice: first for the keys it sets, so a
 # commented-out line is not used next to a key that is set.
@@ -796,6 +873,23 @@ awk -F'=' '
 ' "$work/overrides" "$base" "$base" > "$work/config.ini"
 install -m 0640 -o {{Account}} -g www-data "$work/config.ini" "$d/config.ini"
 grep -E '^db\.(hostname|port|database|username|params|ssl\.mode)=' "$d/config.ini" | sed 's/^/  /'
+# RCON's secret: Octane CMS has to send the same one, also when the emulator got it after the CMS was set up.
+secret=$(grep -sE '^rcon.secret=' "$d/config.ini" | head -1 | cut -d= -f2- | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+if [ -n "$secret" ]; then
+  echo "  rcon.secret is set (the website has to send the same one)"
+  cmsenv={{OctaneCms}}/.env
+  case "$secret" in *"'"*) val="\"$secret\"" ;; *) val="'$secret'" ;; esac
+  if [ -f "$cmsenv" ] && ! grep -qxF "RCON_SECRET=$val" "$cmsenv"; then
+    if grep -q '^RCON_SECRET=' "$cmsenv"; then
+      KEY=RCON_SECRET VALUE="$val" awk 'index($0, ENVIRON["KEY"] "=") == 1 { print ENVIRON["KEY"] "=" ENVIRON["VALUE"]; next } { print }' "$cmsenv" > "$work/cms.env"
+      cat "$work/cms.env" > "$cmsenv"
+    else
+      printf 'RCON_SECRET=%s\n' "$val" >> "$cmsenv"
+    fi
+    echo "  $cmsenv: RCON_SECRET is now the emulator's"
+    systemctl try-restart {{OctaneCmsService}} 2>/dev/null || true
+  fi
+fi
 
 echo "> Writing the start script $d/emulator"
 cat > "$d/emulator" <<'START'
@@ -884,6 +978,8 @@ fn configure_input(credentials: Option<&DatabaseCredentials>, timezone: Option<&
     }
     overrides.push(format!("?nitro.secure.master_key={}{}", new_password(), new_password()));
     overrides.push(format!("?login.remember.jwt.secret={}{}", new_password(), new_password()));
+    // What RCON requests have to come with (the CMS sends the same, as RCON_SECRET); left out next to Atom CMS.
+    overrides.push(format!("?rcon.secret={}{}", new_password(), new_password()));
     format!("{sql}-----OVERRIDES-----\n{}\n", overrides.join("\n"))
 }
 
@@ -899,6 +995,9 @@ pub async fn configure(server: &dyn Server, credentials: Option<&DatabaseCredent
             ("Account", &account()),
             ("LogDirectory", &log_directory()),
             ("Program", PROGRAM),
+            ("AtomCms", &crate::server::shell_quote(&crate::atom_cms::directory())),
+            ("OctaneCms", &crate::server::shell_quote(crate::octane_cms::directory())),
+            ("OctaneCmsService", crate::octane_cms::SERVICE),
             ("EmulatorUser", &user),
             ("Database", &database),
         ],
@@ -1122,6 +1221,7 @@ mod tests {
         let kept = configure_input(None, None);
         let (sql, overrides) = kept.split_once("-----OVERRIDES-----\n").unwrap();
         assert!(sql.is_empty());
+        assert!(overrides.lines().any(|l| l.starts_with("?rcon.secret=") && l.len() > "?rcon.secret=".len() + 20));
         assert!(overrides.contains("?db.database=habbo\n") && overrides.contains("db.ssl.mode=disable\n") && !overrides.contains("db.params"));
     }
 

@@ -467,7 +467,10 @@ puts it in `/var/www/emulator/Emulator` and runs it as a service. On the intro p
     release's `config.example.ini`. Nothing is compiled on the server.
   - **The dev branch, built on the server**: the `dev` branch is cloned to `/var/www/emulator-source` and built with
     `cargo build --release` (Rust from rustup in `/opt/rust`, plus `build-essential` and `pkg-config`; the first build
-    takes 10 minutes or more, and a server with little memory may need a swap file).
+    takes 10 minutes or more). The build needs a few GB of memory: a server with less than 6 GB of RAM and swap
+    together gets a swap file `/swapfile-all-in-1` for the difference (when the disk has room; kept, and switched on
+    at boot through `/etc/fstab`, so later builds have it too) and builds with fewer jobs at a time. A server that
+    allows no swap (some containers) builds without it and may run out of memory.
 
   The choice is the same as **Settings → Repository branches → Octane-Emulator**: **main** takes the release, **dev**
   builds on the server. **Tools → Update emulator** follows it.
@@ -486,7 +489,10 @@ What it does:
    - `Emulator/config.ini` (`640 emulator:www-data`) from `config.example.ini`, with the database filled in:
      `db.hostname=127.0.0.1`, `db.port=3306`, `db.database=habbo`, `db.username` and `db.password` of the emulator
      account, and **`db.ssl.mode=disable`** (the database is on the same machine). Generated secrets for
-     `nitro.secure.master_key` and `login.remember.jwt.secret`. The example's commented-out lines (`#db.ssl.mode=auto`)
+     `nitro.secure.master_key`, `login.remember.jwt.secret` and `rcon.secret` (what every RCON request has to come
+     with; Octane CMS gets the same as `RCON_SECRET`, also when it was set up before, and the manager's own RCON
+     requests send it). With Atom CMS on the server no `rcon.secret` is made: its RCON service sends none, so the
+     emulator would refuse it; RCON stays reachable from 127.0.0.1 only. Its step warns when the emulator has one. The example's commented-out lines (`#db.ssl.mode=auto`)
      are replaced where they are. On a re-run only the database settings change; the rest of your `config.ini` stays
      (with a `.bak-<date>` copy).
    - `mariadb-dump` (`mariadb-client`): the emulator copies the database with it before it migrates it.
@@ -891,7 +897,7 @@ It asks for the hotel's name, then:
 1. **Clone or update** `https://github.com/ObjectRetros/atomcms` in `/var/www/atomcms` (git pull on a re-run).
 2. **.env** from `.env.example` (the old one is kept as `.env.bak-<time>`): `APP_NAME`, `APP_ENV=production`,
    `APP_DEBUG=false`, `APP_URL`, MariaDB on 127.0.0.1 with the `cms` account, `FORCE_HTTPS` and
-   `SESSION_SECURE_COOKIE` for https, `RCON_PORT` from the emulator's `config.ini`.
+   `SESSION_SECURE_COOKIE` for https, `RCON_PORT` from the emulator's `config.ini` (`rcon.port`, else Octane-Emulator's 30001).
 3. **composer install** (with the dev packages: AtomCMS' seeder uses Faker on an empty `users` table).
 4. **Database**: `php artisan key:generate` (once), `storage:link`, `migrate --seed` on the first install
    (only `migrate` later). AtomCMS handles the emulator's own `password_resets` table itself, and only adds
@@ -907,7 +913,7 @@ It asks for the hotel's name, then:
    | `group_badge_path` | `/gamedata/c_images/groupbadge/badge` |
    | `furniture_icons_path` | `/gamedata/icons` |
    | `ads_picture_path` / `ads_path_filesystem` | `/gamedata/custom` / `/var/www/gamedata/custom` |
-   | `rcon_ip` / `rcon_port` | `127.0.0.1` / the emulator's `rcon.port` |
+   | `rcon_ip` / `rcon_port` | `127.0.0.1` / the emulator's `rcon.port`, else 30001 (Octane-Emulator's default) |
 
 5. **Theme**: `npm ci` and `npm run build:atom` (the atom theme and the housekeeping).
 6. **Octane on /client**: in `package.json` (the change from the guide)
@@ -1509,9 +1515,11 @@ Skip either step to run only the other one.
 
 #### Images (emulator assets)
 
-The third step puts the client images and group badge parts that the Habbo downloads do not have into gamedata. Polaris
-ships them in its repository (`/var/www/emulator/Assets`), and the installer has a copy in `Assets/` next to its
-executable (from `source/Assets/` in this repository; put extra images of your own there too):
+The third step puts the client images and group badge parts that the Habbo downloads do not have into gamedata.
+Octane-Emulator ships them in `Assets/` of its repository: installing or updating it keeps that version's `Assets/` in
+`/var/www/emulator/Emulator/Assets` (from the release's source on GitHub, or from `/var/www/emulator-source` for a dev
+build; a version without `Assets/` leaves it out). The installer has a copy in `Assets/` next to its executable (from
+`source/Assets/` in this repository; put extra images of your own there too):
 
 | `Assets/...` | Server (`/var/www/gamedata/...`) | Used by |
 |---|---|---|
@@ -1525,10 +1533,10 @@ executable (from `source/Assets/` in this repository; put extra images of your o
 | any other folder `X` in the installer's `Assets/` | `X` | added to the installer's `Assets/` = uploaded to the same path, no code change needed |
 
 Each subfolder of `c_images` (and of any other folder you add) is a row of its own in the step, with how many of its
-files the server misses; files beside those subfolders, and subfolders only the emulator's clone has, are counted in
+files the server misses; files beside those subfolders, and subfolders only the emulator's copy has, are counted in
 **Other game images**, which shows only when there is something in it.
 
-Files the Polaris clone has are copied on the server itself; the rest is uploaded from the installer. Only missing files
+Files the emulator's copy has are copied on the server itself; the rest is uploaded from the installer. Only missing files
 are added, so images you changed stay. Without the preload images Octane does not start: it drops the SSO ticket it got
 from the CMS and logs in with an empty one, and the emulator logs `Client is trying to connect with an invalid SSO
 ticket!` for every login (the browser console shows the file: `Initialization failed — falling back to login`). The
@@ -1751,7 +1759,7 @@ page has the rest:
   ripper wrote instead, in its own mode (Replace deletes your whole catalogue first), through the usual import preview.
 - In **Checks**, **Merge into #id** moves the offers, sub-pages and front page tiles of pages that share an internal
   name to the first one, then deletes the others, after asking.
-- **Publish** asks the running emulator over its RCON port (`rcon.port` in `config.ini`, on 127.0.0.1 of the server) to
+- **Publish** asks the running emulator over its RCON port (`rcon.port` in `config.ini`, else 30001, on 127.0.0.1 of the server) to
   load the catalogue again (`updatecatalog`); the players online are told to refresh it. Saved changes show in the hotel
   after a publish.
 

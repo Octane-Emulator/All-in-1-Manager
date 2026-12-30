@@ -151,6 +151,18 @@ keep_schema() {
   echo "$2" > "$s/source"
   echo "  $s: the schema contract of $2"
 }
+# The hotel images of this version (Assets/ of Octane-Emulator), for Deploy Assets and the Octane step: copied into
+# gamedata where a file is missing. Without them the manager's own Assets copy is used.
+keep_assets() {
+  a="$d/Assets"
+  if [ ! -d "$1/Assets" ]; then echo "  (no Assets folder in $2: the manager's own copy of the images is used)"; return 0; fi
+  rm -rf "${a:?}.new"
+  cp -a "$1/Assets" "$a.new"
+  chown -R emulator:www-data "$a.new"
+  rm -rf "${a:?}"
+  mv "$a.new" "$a"
+  echo "  $a: the hotel images of $2 ($(find "$a" -type f | wc -l) files)"
+}
 
 echo "> Build tools (build-essential, pkg-config, git)"
 missing=
@@ -176,10 +188,45 @@ commit=$(git -C "$src" rev-parse --short HEAD)
 echo "  at $commit"
 if [ -x "$d/octane-emulator" ] && [ "$(head -1 "$d/octane-emulator.source" 2>/dev/null)" = "dev $commit" ]; then
   echo "  $d/octane-emulator is built from $commit already"
-  [ "$(cat "$d/schema/source" 2>/dev/null)" = "dev $commit" ] || keep_schema "$src/database/emulator" "dev $commit"
+  [ "$(cat "$d/schema/source" 2>/dev/null)" = "dev $commit" ] || { keep_assets "$src" "dev $commit"; keep_schema "$src/database/emulator" "dev $commit"; }
   echo "VERSION=dev $commit"
   echo "CHANGED=no"
   exit 0
+fi
+# The release build links in one go (codegen-units 1, thin LTO) and needs a few GB: a server with less memory and swap
+# than 6144 MB gets a swap file, kept for later builds, and builds with fewer jobs at a time.
+mem=$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo)
+swap=$(awk '/^SwapTotal:/ {print int($2 / 1024)}' /proc/meminfo)
+echo "> Memory: ${mem} MB, swap ${swap} MB"
+if [ $((mem + swap)) -lt 6144 ]; then
+  sf=/swapfile-all-in-1
+  if [ -f "$sf" ] && ! grep -q "^$sf " /proc/swaps; then
+    swapon "$sf" 2>/dev/null && echo "  $sf switched on again"
+  fi
+  swap=$(awk '/^SwapTotal:/ {print int($2 / 1024)}' /proc/meminfo)
+  short=$(( 6144 - mem - swap ))
+  if [ $short -gt 0 ] && [ ! -f "$sf" ]; then
+    gb=$(( (short + 1023) / 1024 ))
+    free=$(df -Pm "$(dirname "$sf")" | awk 'NR == 2 {print $4}')
+    if [ "${free:-0}" -lt $(( gb * 1024 + 4096 )) ]; then
+      echo "  Not enough disk for a ${gb} GB swap file (${free} MB free): the build may run out of memory."
+    else
+      echo "  Making a ${gb} GB swap file $sf (kept, and switched on at boot)"
+      fallocate -l "${gb}G" "$sf" 2>/dev/null || dd if=/dev/zero of="$sf" bs=1M count=$(( gb * 1024 )) status=none
+      chmod 600 "$sf"
+      if mkswap "$sf" >/dev/null && swapon "$sf"; then
+        grep -q "^$sf " /etc/fstab || echo "$sf none swap sw 0 0" >> /etc/fstab
+      else
+        rm -f "$sf"
+        echo "  This server does not allow swap (a container?): the build may run out of memory."
+      fi
+    fi
+  fi
+  # Fewer jobs at a time: each one holds its own memory.
+  jobs=$(( mem / 2048 ))
+  [ $jobs -ge 1 ] || jobs=1
+  export CARGO_BUILD_JOBS=$jobs
+  echo "  building with $jobs job(s) at a time"
 fi
 cd "$src"
 echo "> cargo build --release (the first build takes 10 minutes or more)"
@@ -205,6 +252,7 @@ install -m 0640 -o emulator -g www-data example/config.ini "$d/config.example.in
 echo "dev $commit" > "$d/octane-emulator.source"
 chown emulator:www-data "$d/octane-emulator.source"
 echo "  built in $(( ($(date +%s) - start) / 60 )) min: $d/octane-emulator"
+keep_assets "$src" "dev $commit"
 keep_schema "$src/database/emulator" "dev $commit"
 echo "VERSION=dev $commit"
 echo "CHANGED=yes"
