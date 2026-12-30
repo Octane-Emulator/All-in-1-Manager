@@ -124,6 +124,7 @@ pub async fn perform(tool: Tool, job: &Job) -> Result<()> {
         Tool::RestartNginx => restart_nginx(job).await,
         Tool::RestartTraefik => restart_traefik(job).await,
         Tool::RestartAll => restart_all(job).await,
+        Tool::CleanupEmulator => cleanup_emulator(job).await,
         Tool::FixVisitorIps => fix_visitor_ips(job).await,
         Tool::FirewallRules => firewall_rules(job).await,
         Tool::EnableFirewall => enable_firewall(job).await,
@@ -1036,6 +1037,69 @@ async fn update_system(job: &Job) -> Result<()> {
     Ok(())
 }
 
+
+async fn cleanup_emulator(job: &Job) -> Result<()> {
+    let server = job.server();
+    let found = emulator::cleanup(server, false, &|_| {}).await?;
+    match found.stopped.as_deref() {
+        Some("polaris") => {
+            let run = job.start_run(&[n("Look in the emulator folder")]);
+            run.done(t("Polaris"));
+            run.result(
+                ResultKind::Warning,
+                t("Polaris still runs this hotel"),
+                t("Migrate it to Octane-Emulator first: the window that opens after logging in, or the Emulator step of the installation. Polaris needs its files until then."),
+            );
+            return Ok(());
+        }
+        Some(_) => {
+            let run = job.start_run(&[n("Look in the emulator folder")]);
+            run.done(t("not installed"));
+            run.result(ResultKind::Warning, t("The emulator is not installed"), t("Run the Emulator step of the installation first."));
+            return Ok(());
+        }
+        None => {}
+    }
+    let folder = emulator::repository();
+    if found.items.is_empty() {
+        let run = job.start_run(&[n("Look in the emulator folder")]);
+        run.done(t("nothing to remove"));
+        run.result(ResultKind::Success, t("The emulator folder is clean"), &tf("{folder} holds only what Octane-Emulator uses.", &[("folder", &folder)]));
+        return Ok(());
+    }
+    const SHOWN: usize = 15;
+    let mut list: Vec<String> = found.items.iter().take(SHOWN).map(|(path, kb)| format!("•  {path}   ({})", crate::views::doctor::size_text(*kb))).collect();
+    if found.items.len() > SHOWN {
+        list.push(tf("... and {count} more", &[("count", &(found.items.len() - SHOWN).to_string())]));
+    }
+    let message = format!(
+        "{}\n\n{}\n\n{}",
+        tf(
+            "{count} item(s) in {folder} that Octane-Emulator does not use ({size}):",
+            &[("count", &found.items.len().to_string()), ("folder", &folder), ("size", &crate::views::doctor::size_text(found.total_kb))]
+        ),
+        list.join("\n"),
+        t("They are packed into an archive in /root first, then removed. The program, config.ini, the start script, its schema and Assets, its database copies and the folders the settings name stay. The emulator keeps running."),
+    );
+    if !job.confirm(t("Clean up the emulator folder?"), &message, t("Pack and remove")).await {
+        return Ok(());
+    }
+    let run = job.start_run(&[n("Pack and remove")]);
+    let log = run.logger();
+    let done = emulator::cleanup(server, true, &log).await?;
+    let archive = done.archive.unwrap_or_default();
+    run.done(&tf("{count} removed", &[("count", &done.items.len().to_string())]));
+    run.result(
+        ResultKind::Success,
+        t("The emulator folder is cleaned up"),
+        &tf(
+            "{count} item(s) ({size}) were removed from {folder}. They are kept in {archive}: unpack it with tar -xzf {archive} -C {folder} to get them back, or delete it once the hotel runs well.",
+            &[("count", &done.items.len().to_string()), ("size", &crate::views::doctor::size_text(done.total_kb)), ("folder", &folder), ("archive", &archive)],
+        ),
+    );
+    Ok(())
+}
+
 async fn update_emulator(job: &Job) -> Result<()> {
     let server = job.server();
     let state = emulator::inspect(server).await?;
@@ -1068,7 +1132,7 @@ async fn update_emulator(job: &Job) -> Result<()> {
     let log = run.logger();
     let old = state.source.clone().unwrap_or_default();
     let installed = emulator::install(server, source, &log).await?;
-    run.done(&installed.version);
+    run.done(&crate::views::emulator::version_label(&installed.version, None));
     // Settings a newer config.example.ini brought, added to config.ini (the values there stay).
     let added = emulator::add_new_settings(server, &log).await?;
     run.done(&if added.is_empty() { t("none").to_string() } else { tf("{count} added", &[("count", &added.len().to_string())]) });
@@ -1118,7 +1182,7 @@ async fn refresh_client_cache(job: &Job) -> Result<()> {
         }
         None => {
             run.done(t("not installed"));
-            run.result(ResultKind::Warning, t("Nothing to refresh"), t("Octane is not installed on this server yet (it has no configuration): run the Octane step first."));
+            run.result(ResultKind::Warning, t("Nothing to refresh"), t("Octane UI is not installed on this server yet (it has no configuration): run the Octane UI step first."));
         }
     }
     Ok(())
@@ -1139,8 +1203,8 @@ async fn sync_octane_config(job: &Job) -> Result<()> {
     run.done(&site.client_url());
     run.result(
         ResultKind::Success,
-        t("The Octane configuration is in sync"),
-        t("The settings a newer Octane brought are in your configuration (see the log), with their default values; your own values stayed. Players get them when they reload the hotel. Change them in HOTEL → Client configuration."),
+        t("The Octane UI configuration is in sync"),
+        t("The settings a newer Octane UI brought are in your configuration (see the log), with their default values; your own values stayed. Players get them when they reload the hotel. Change them in HOTEL → Client configuration."),
     );
     Ok(())
 }
@@ -1148,9 +1212,9 @@ async fn sync_octane_config(job: &Job) -> Result<()> {
 async fn update_octane(job: &Job) -> Result<()> {
     let server = job.server();
     let run = job.start_run(&[
-        n("git pull Octane-Renderer and Octane"),
+        n("git pull Octane-Renderer and Octane UI"),
         n("Octane-Renderer: fresh yarn install"),
-        n("Octane: fresh yarn install"),
+        n("Octane UI: fresh yarn install"),
         n("Configuration for the site"),
         n("yarn build"),
         n("Serve and test"),
@@ -1183,9 +1247,9 @@ async fn update_octane(job: &Job) -> Result<()> {
     octane::refresh_gamedata_version_after(server, &log).await;
     run.result(
         ResultKind::Success,
-        &tf("Octane is updated on {url}", &[("url", &site.client_url())]),
+        &tf("Octane UI is updated on {url}", &[("url", &site.client_url())]),
         &tf(
-            "Octane-Renderer {renderer}, Octane {octane}. Players get the new client when they reload the page.",
+            "Octane-Renderer {renderer}, Octane UI {octane}. Players get the new client when they reload the page.",
             &[("renderer", &renderer), ("octane", &octane_commit)],
         ),
     );
@@ -1289,7 +1353,7 @@ async fn update_atom_cms(job: &Job) -> Result<()> {
         .confirm(
             t("Update AtomCMS?"),
             &tf(
-                "git pull in {directory}, then composer install, the new database migrations and the theme build. The site keeps running; visitors may see an error for a moment while the files change. Octane is not changed.",
+                "git pull in {directory}, then composer install, the new database migrations and the theme build. The site keeps running; visitors may see an error for a moment while the files change. Octane UI is not changed.",
                 &[("directory", &directory)],
             ),
             t("Update AtomCMS"),
@@ -1334,7 +1398,7 @@ async fn update_octane_cms(job: &Job) -> Result<()> {
             .as_ref()
             .map(|b| tf(" on branch {branch} (Settings → Repository branches; a clone on another branch is switched over first)", &[("branch", b)]))
             .unwrap_or_default(),
-        t(", then new settings of .env.example added to .env and this server's paths filled in (your own values stay) and checked, then npm install and the build, and the octane-cms service is restarted: the website is away for a few seconds. Octane and the emulator are not changed.")
+        t(", then new settings of .env.example added to .env and this server's paths filled in (your own values stay) and checked, then npm install and the build, and the octane-cms service is restarted: the website is away for a few seconds. Octane UI and the emulator are not changed.")
     );
     if !job.confirm(t("Update Octane CMS?"), &message, t("Update Octane CMS")).await {
         return Ok(());

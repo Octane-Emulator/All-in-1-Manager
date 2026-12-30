@@ -6,8 +6,8 @@ machine over SSH:
 | Component | Repository |
 |-----------|------------|
 | Octane-Emulator (Rust game server + MariaDB) | <https://github.com/Octane-Emulator/Octane-Emulator> |
-| Octane (browser client) | <https://github.com/duckietm/Octane> |
-| Octane Renderer | <https://github.com/duckietm/Octane-Renderer> |
+| Octane (browser client) | <https://github.com/Octane-Emulator/Octane-UI> |
+| Octane Renderer | <https://github.com/Octane-Emulator/Octane-Renderer> |
 | AtomCMS (addon, optional) | <https://github.com/ObjectRetros/atomcms> |
 
 The GUI looks like a Habbo hotel: hotel-blue sidebar, the yellow of the hotel logo, green "go" buttons, panels with a
@@ -46,9 +46,9 @@ the build version (the emulator's JAR, Octane's and the renderer's `package.json
 its clone, and whether GitHub has something new. That comes from the same `git fetch` as **Tools → Check for
 updates** (right after logging in, and again after every update; **Check again** fetches once more), counted
 against the branches chosen in **Settings → Repository branches**. A component that is behind gets
-**N NEW COMMITS** and an **Update** button, which opens Tools and runs that update (Update emulator, Update Octane,
+**N NEW COMMITS** and an **Update** button, which opens Tools and runs that update (Update emulator, Update Octane UI,
 Update AtomCMS or Update Octane CMS) with its question and progress there. Octane and Octane-Renderer are updated and built together,
-so both rows run Update Octane. AtomCMS and Octane CMS get a row of their own once they are installed.
+so both rows run Update Octane UI. AtomCMS and Octane CMS get a row of their own once they are installed.
 
 The last row, **Operating system**, shows the server's distribution and kernel and whether its packages are up to date:
 **UP TO DATE**, or **N UPDATES (M SECURITY)** with an **Update** button that runs **Tools → Update system** (hover the
@@ -61,7 +61,7 @@ and skips that when apt is busy (unattended-upgrades). Nothing is installed. A s
 to the current Unix time. Octane asks for the gamedata (FurnitureData, texts, figure map ...) with that version and
 `cache: 'no-cache'`, so a browser keeps its copy and gets a quick "not modified" while nothing changed; a new version
 makes every client load the gamedata again at its next start. The tool does this by itself after the steps that change
-gamedata or the client: Deploy assets, the Octane step, **Update Octane**, **Update emulator** (new images from its
+gamedata or the client: Deploy assets, the Octane UI step, **Update Octane UI**, **Update emulator** (new images from its
 `Assets/`), the default catalogue, Import custom furniture, Fix offer IDs and Furniture language. The value is written
 in `public/configuration` (a new build keeps it) and in `dist/configuration` (what the hotel serves, live at once), in
 the file that has the key, else next to `socket.url`; its comments and layout stay.
@@ -153,7 +153,7 @@ by the wizard.
 
 **Skip what is installed** (next to the buttons, on by default): every step first looks at the server. A step that is
 installed already is skipped by itself, and the wizard stops at each step that is missing, so after deleting a part
-(such as `/var/www/Octane`, `/var/www/Octane-Renderer`, the Polaris clone in `/var/www/emulator`, or `/opt/traefik`) a
+(such as `/var/www/Octane-UI`, `/var/www/Octane-Renderer`, the Polaris clone in `/var/www/emulator`, or `/opt/traefik`) a
 run of Install New Server only stops at what has to come back. You still press its install button (its settings are
 shown first); after a step that ran well the next one opens. Without the box, every step waits for **Skip** or
 install. Octane is only rebuilt when something it is built from changed: Octane, Octane-Renderer (their commits and
@@ -431,11 +431,28 @@ does not delete them itself.
 
 | Step | Repository | Folder on the server |
 |------|------------|----------------------|
-| Octane | https://github.com/duckietm/Octane | `/var/www/Octane` |
-| Renderer | https://github.com/duckietm/Octane-Renderer | `/var/www/Octane-Renderer` |
+| Octane | https://github.com/Octane-Emulator/Octane-UI | `/var/www/Octane-UI` |
+| Renderer | https://github.com/Octane-Emulator/Octane-Renderer | `/var/www/Octane-Renderer` |
 
 Each step clones the full history (so `git pull` can update it later) and installs git first when needed. The
 log keeps only the readable progress lines.
+
+Octane and the Renderer moved from `duckietm/Octane` and `duckietm/Octane-Renderer` to `Octane-Emulator/Octane-UI` and
+`Octane-Emulator/Octane-Renderer`. A clone of the old address counts as the same repository: the next update (the
+step again, **Update Octane UI**) points its `origin` at the new address first, and a branch saved in Settings under the
+old name is kept. The old repositories called the branch `Dev`, the new ones `dev`: a clone on `Dev` switches to `dev`.
+Their `main` ended in a merge commit the new `main` does not have (it changes no file); a clone there moves to the new
+`main` (`git reset --hard`, the old commit kept as `refs/all-in-1/before-move`). That only happens when the clone's own
+commits beyond the new branch change no file, or came from the old repository just now: a commit made on the server
+stops the update with git's message, as before.
+
+The client's folder is `/var/www/Octane-UI` (it was `/var/www/Octane`). A server that still has the old folder, an
+Octane clone, and no new one gets it moved at the next login: the folder (and the development server's
+`/var/www/develop/Octane`) is renamed, and the NGINX sites, systemd units, cron files, scripts in `/usr/local` and
+`build.sh` that name the old path are changed with it, their old versions kept in `/root/octane-ui-move-<time>`.
+NGINX is tested and reloaded (the site keeps running); when it does not accept the result, everything is put back.
+A folder chosen by hand in **Settings → Server layout** is never moved, and a layout that still says `/var/www/Octane`
+reads as `/var/www/Octane-UI`.
 
 Every step has a **Branch** choice: **main** (stable, the version the hotel runs on) or **dev** (the newest
 changes, not always stable). The choice is remembered per repository in `configuration/settings.json`, so the
@@ -471,6 +488,12 @@ puts it in `/var/www/emulator/Emulator` and runs it as a service. On the intro p
     together gets a swap file `/swapfile-all-in-1` for the difference (when the disk has room; kept, and switched on
     at boot through `/etc/fstab`, so later builds have it too) and builds with fewer jobs at a time. A server that
     allows no swap (some containers) builds without it and may run out of memory.
+    The step names what runs as "the dev build of `abc1234` (date · title)": the commit it was built from, kept in
+    `octane-emulator.source`, with that commit's date and title from the source folder. The dashboard's emulator row
+    shows the same: `dev @ abc1234 · date`, with the title when you hover it (without that commit in the source folder,
+    the date the program was built). **Server status** shows it as well: Version `dev build`, the commit, and that date,
+    whose tip says which of the two it is. On **Tools**, after **Check for updates**, the Update emulator tile reads
+    `dev build abc1234 of 2026-12-01 10:20, 2 new commit(s)`, and the line under the tiles `since abc1234 of …`.
 
   The choice is the same as **Settings → Repository branches → Octane-Emulator**: **main** takes the release, **dev**
   builds on the server. **Tools → Update emulator** follows it.
@@ -552,7 +575,7 @@ https://example.com/api/...  Traefik          -> Polaris    http://127.0.0.1:209
    (and `/debian`): conflicting packages (`docker.io`, `podman-docker`, `containerd`, `runc` ...) are removed after
    you agree, the key `9DC858229FC7DD38854AE2D88D81803C0EBFCD88` is checked, `docker.sources` is added, and
    `docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin` are installed.
-2. **NGINX** gets the site `/etc/nginx/sites-available/hotel` (`source/crates/remote/src/hotel_site.rs`; the Octane step writes the same
+2. **NGINX** gets the site `/etc/nginx/sites-available/hotel` (`source/crates/remote/src/hotel_site.rs`; the Octane UI step writes the same
    file with its own root), modelled on a production Octane site:
    - `listen 127.0.0.1:85` only (so it is reachable through Traefik only), `server_name` with and without `www.`,
      `real_ip` from Traefik, `server_tokens off`, `autoindex off`, security headers (`X-Content-Type-Options`,
@@ -599,12 +622,12 @@ cd /opt/traefik && docker compose pull && docker compose up -d   # update Traefi
 
 Uses the address from the web access step; nothing to fill in. For `https://example.com`:
 
-1. `yarn install` in `/var/www/Octane-Renderer`, then in `/var/www/Octane` (Node.js 26 and Yarn 4 from `/usr/bin`).
-2. In `/var/www/Octane/public/configuration`, `client-mode`, `hotlooks`, `infostand_backgrounds`, `news`,
+1. `yarn install` in `/var/www/Octane-Renderer`, then in `/var/www/Octane-UI` (Node.js 26 and Yarn 4 from `/usr/bin`).
+2. In `/var/www/Octane-UI/public/configuration`, `client-mode`, `hotlooks`, `infostand_backgrounds`, `news`,
    `renderer-config` and `ui-config` `.json` are created from the `.example` files (existing files are kept), and
    the URL keys are set (an existing file that changes is saved as `.bak-<time>` first).
    `renderer-config`, `ui-config` and `client-mode` **follow their `.example`** on every run (also after
-   **Update Octane** pulls a newer one): a key the `.example` has and the `.json` lacks is added with the example's
+   **Update Octane UI** pulls a newer one): a key the `.example` has and the `.json` lacks is added with the example's
    value, also inside nested settings, and the keys are put in the example's order; keys only your `.json` has stay,
    after them. A value already in the `.json` is never changed (lists neither) apart from the URL keys below. The
    data files (`news`, `hotlooks`, `infostand_backgrounds`) are left as they are.
@@ -621,7 +644,7 @@ Uses the address from the web access step; nothing to fill in. For `https://exam
    **Newer Octane (`config.jsonc` + `config/`).** An Octane that ships `config.example.jsonc` no longer reads
    `renderer-config.json` and `ui-config.json`: `config.jsonc` lists `config/server.jsonc`, `config/hotel.jsonc`,
    `config/features.jsonc` and `config/data.jsonc`, loaded in that order (a key in a later file wins). The step (and
-   **Update Octane**) then:
+   **Update Octane UI**) then:
    - **moves an existing hotel over** once, with Octane's own `yarn config:split` (`scripts/config-split.mjs`): every
      key the hotel set goes to its section, old key names are renamed, keys no code reads go to the last section of
      `config/hotel.jsonc`. A new hotel gets `config.example.jsonc` and `config.example/` copied instead;
@@ -661,7 +684,7 @@ Uses the address from the web access step; nothing to fill in. For `https://exam
      `config.example.jsonc` lists that your `config.jsonc` lacks is added to it, and made from its example.
      **Tools → Sync Octane configuration** does this at any time with the newest examples of the branch;
    - prints Octane's `yarn config:sync` report (missing install addresses, keys set to the default anyway, old
-     names, keys no code reads). It only reports; the full list: `cd /var/www/Octane && yarn config:sync`.
+     names, keys no code reads). It only reports; the full list: `cd /var/www/Octane-UI && yarn config:sync`.
 
    A hotel already on the new layout is only checked: a second run changes nothing. The test at the end of the step
    loads `config.jsonc` and each file it lists through the hotel's address and looks for `socket.url` in them.
@@ -674,9 +697,9 @@ Uses the address from the web access step; nothing to fill in. For `https://exam
    copied in later as root or another user stay writable for the emulator and readable for NGINX. Run it again if
    an upload tool reset the permissions. `news/news.json` (the login screen's news, `login.news.url`) gets a "Welcome to <address>!"
    message when it does not exist yet; your own news is never overwritten.
-4. `yarn build` (and `/var/www/Octane/build.sh`, which runs both `yarn install`s and the build again: use it after
+4. `yarn build` (and `/var/www/Octane-UI/build.sh`, which runs both `yarn install`s and the build again: use it after
    changing the configuration or after a `git pull`).
-5. The hotel site is written again with `root /var/www/Octane/dist` (also when it came from an older version of
+5. The hotel site is written again with `root /var/www/Octane-UI/dist` (also when it came from an older version of
    the web access step), and the step checks through Traefik that
    `index.html` and `configuration/renderer-config.json` are served.
 
@@ -702,8 +725,8 @@ Uses the address from the web access step; nothing to fill in. For `https://exam
    created for the `www-data` group.
 
 ```sh
-nano /var/www/Octane/public/configuration/ui-config.json   # e.g. hotel.name
-/var/www/Octane/build.sh                                   # rebuild dist/ with it
+nano /var/www/Octane-UI/public/configuration/ui-config.json   # e.g. hotel.name
+/var/www/Octane-UI/build.sh                                   # rebuild dist/ with it
 ```
 
 ### Step 11 – Harden the server
@@ -1005,7 +1028,7 @@ Then register on `/register` (or log in with an account the hotel already has), 
 (`UPDATE users SET rank = 7 WHERE username = 'yourname';`), log in again and open `/housekeeping` (rank 7 or higher).
 More settings (mail, PayPal, Turnstile) go in `/var/www/octane-cms/.env`, followed by `systemctl restart octane-cms`;
 its log is `journalctl -u octane-cms`. Once installed it has a row on the dashboard with its branch, commit and
-version, and **N NEW COMMITS** with an **Update** button when its branch has something new; **Tools → Update Octane
+version, and **N NEW COMMITS** with an **Update** button when its branch has something new; **Tools → Update Octane UI
 CMS** does `git pull`, then brings `.env` in line with the new push: settings the new `.env.example` has and `.env`
 lacks are added, this server's settings (the paths above, `AVATAR_*` included) are filled in where they are empty
 (values you changed stay), and `.env` is checked as in step 4; a required setting that is empty stops the update
@@ -1157,7 +1180,7 @@ without touching the live hotel. Everything lives in **`/var/www/develop`**:
 | Emulator | `/var/www/develop/emulator/Emulator/octane-emulator` (its own Octane-Emulator), service `emulator-dev` | `/var/www/emulator/Emulator`, service `emulator` |
 | Ports | RCON 3011, websocket/API **2097** | 30001, 2096 |
 | Database | `<database>_dev`, a copy of the hotel's | `<database>` |
-| Octane | `/var/www/develop/Octane` and `Octane-Renderer` (own clones and build) | `/var/www/Octane`, `/var/www/Octane-Renderer` |
+| Octane | `/var/www/develop/Octane` and `Octane-Renderer` (own clones and build) | `/var/www/Octane-UI`, `/var/www/Octane-Renderer` |
 | Logs | `/var/www/develop/logs/emulator.log` | `/var/log/emu/emulator.log` |
 | Website | NGINX site `hotel-develop` on 127.0.0.1 (85-95), Traefik `dynamic/develop.yml` | `hotel`, `dynamic/hotel.yml` |
 
@@ -1502,11 +1525,11 @@ only be bought from a catalogue page with the matching layout (guild_custom_furn
 
 The second step of Deploy Assets installs the client's own interface texts (buttons, windows, messages). Octane's
 `renderer-config.json` loads them from `${gamedata.url}/config/UITexts.jsonc`, and Octane ships them per language in
-[public/configuration](https://github.com/duckietm/Octane/tree/main/public/configuration) as
+[public/configuration](https://github.com/Octane-Emulator/Octane-UI/tree/main/public/configuration) as
 `UITexts_<language>.jsonc.example` (ar, de, en, es, fr, it, nl).
 
 Choose the language; the step copies `UITexts_<language>.jsonc.example` from the Octane clone on the server
-(`/var/www/Octane/public/configuration`), or downloads it from GitHub when there is no clone, to
+(`/var/www/Octane-UI/public/configuration`), or downloads it from GitHub when there is no clone, to
 `/var/www/gamedata/config/UITexts.jsonc` (owner www-data). It shows which language is installed now. A
 `UITexts.jsonc` that matches none of Octane's languages (your own edits) is kept as `UITexts.jsonc.bak-<time>` first.
 Skip either step to run only the other one.
@@ -2134,7 +2157,7 @@ that is not made yet is marked *not made yet*; one the built client has no copy 
 With a newer Octane (`config.jsonc` + `config/`), **Main** lists **Load order** (`config.jsonc`), then **Server**,
 **Hotel**, **Features** and **Data tables** (`config/server.jsonc`, `hotel.jsonc`, `features.jsonc`, `data.jsonc`)
 in the order the client loads them, each with its example from `config.example/`. Their `// ==== Section ====` comments become
-headings in the form, the key comments show as help, and both stay when you save. Once **Update Octane** has moved a hotel over, the old
+headings in the form, the key comments show as help, and both stay when you save. Once **Update Octane UI** has moved a hotel over, the old
 `renderer-config.json` and `ui-config.json` are renamed to `.old` and no longer listed; one put back by hand shows
 under **Other**, marked *not loaded*. The newer example names (`client-mode.example.json`, `radio-stations.example.jsonc`,
 ...) are recognised as well.
@@ -2309,7 +2332,7 @@ afterwards so the row shows the new version.
   | Emulator (Polaris clone; it runs from `Emulator/` in it) | `/var/www/emulator` |
   | Emulator account | `emulator` |
   | Emulator logs | `/var/log/emu` |
-  | Octane / Octane-Renderer | `/var/www/Octane`, `/var/www/Octane-Renderer` |
+  | Octane / Octane-Renderer | `/var/www/Octane-UI`, `/var/www/Octane-Renderer` |
   | Gamedata (served on `/gamedata`) | `/var/www/gamedata` |
   | AtomCMS, and **AtomCMS installed**: Detect / Installed / Not installed | `/var/www/atomcms`, Detect |
   | Database backups | `/var/backups/all-in-1` |
@@ -2340,7 +2363,7 @@ afterwards so the row shows the new version.
   the UI texts, the emulator's badge folders, AtomCMS's badge and texts settings and **Deploy Assets** use these places:
   Deploy Assets sends each downloaded folder (laid out the standard way on this computer) to the folder the layout gives
   it, and each config file to its own place, under its own name. Your client's `renderer-config.json` must point to the
-  same places (the Octane step only writes the standard ones).
+  same places (the Octane UI step only writes the standard ones).
 
   **Emulator account** is a list of the server's accounts once you are logged in: `root`, the people's accounts and
   the accounts in group `www-data` (where the emulator's account lives), each with a short note. **+ Create a new
@@ -2368,9 +2391,10 @@ afterwards so the row shows the new version.
   only until another profile comes in use. Deleting a profile puts its servers back on Default. Stored in `configuration/settings.json` under
   `LayoutProfiles` (name and paths) and `ServerLayouts` (server → profile); the settings backup includes them.
 - **Repository branches**: the branch for Octane-Emulator, Octane, Octane-Renderer and Octane CMS: **main** or **dev**
-  (for Octane-Emulator, **main** is its newest release and **dev** its dev branch built on the server). This is the
+  (for Octane-Emulator, **main** is its newest release and **dev** its dev branch built on the server; when you are
+  logged in, the line under it says what the server runs, a dev build with its commit and that commit's date). This is the
   one choice the whole program follows: the clone steps of Install New Server, **Tools → Update emulator** and
-  **Tools → Update Octane**, and the update check that counts new commits. A clone that is on another branch is
+  **Tools → Update Octane UI**, and the update check that counts new commits. A clone that is on another branch is
   switched over (`git fetch` + `git checkout`) the next time it is updated, never silently: the clone step and the
   update check both say so first. A change made on a clone step is saved back here, so the two always agree.
   Stored in `configuration/settings.json` under `Branches`; a repository left on main is not written.
@@ -2380,7 +2404,7 @@ afterwards so the row shows the new version.
   client the same way (`crypto.ws.enabled`, `crypto.ws.signing.enabled` and Polaris' `crypto.ws.signing.public_key`
   pinned, in `config/server.jsonc` and in what the hotel serves, `dist/configuration`: live when players reload, no
   build needed). It is only turned on for an https hotel (browsers only encrypt on a secure page) with an Octane that
-  has these settings (else it stays off and says why: on http, or Update Octane first); Polaris and the client are
+  has these settings (else it stays off and says why: on http, or Update Octane UI first); Polaris and the client are
   always set the same, as a client with encryption on waits for a hello that Polaris only sends with it on. The Octane
   step of Install New Server applies it; changed while logged in it is applied at once (a restart of the emulator
   when Polaris' settings change: players are disconnected for a moment). Off sets both off. Stored in
@@ -2422,7 +2446,7 @@ backup at the bottom. Without a login the server tools are greyed out, with a **
 
 | Tool | What it does |
 |---|---|
-| **Health check** | one read-only look at the whole server, as green, yellow and red lines: the emulator (and its websocket port: `ws.port` from `emulator_settings`, else from `config.ini`, else 2096), MariaDB, NGINX, PHP-FPM, Docker, Traefik, Fail2Ban and CrowdSec, the hotel site answering where Traefik sends it (127.0.0.1:85, or with a CMS on its own port that port, plus Octane on 127.0.0.1:85/client/; a redirect counts as an answer), disk (yellow from 80 %, red from 90 %), memory, load against the cores, the https certificate (yellow under 21 days, red under 7), the newest database backup in `/var/backups/all-in-1` (yellow when there is none or it is older than 7 days), pending (security) updates, a reboot the system asks for, the firewall, the clock (NTP) and the processor (red without SSSE3/SSE4.1, which the Octane CMS build needs; yellow when the rest of x86-64-v2 is missing; not shown on other architectures). **Database schema**: the hotel database against every table and column the emulator reads (its schema contract), red with the missing ones (a migration never ran: restart the emulator), and yellow for tables the emulator's own migrations made that it no longer reads. Octane-Emulator carries its contract inside the program, so installing or updating it keeps a copy of that version's `contract.json` and its migrations' table statements in `/var/www/emulator/Emulator/schema/` (for a release from its source on GitHub, for a dev build from `/var/www/emulator-source`); Polaris' comes from its jar. Without that copy (an emulator installed before this, until **Update emulator** runs) the line is left out. A problem has a **Fix** button that runs the matching tool below (Restart emulator, Create full database backup, Update system, Enable firewall, ...), with its usual question and log. The check runs when the page opens and on **Check again**; nothing on the server is changed. See [Health check and History](#health-check-and-history) |
+| **Health check** | one read-only look at the whole server, as green, yellow and red lines: the emulator (and its websocket port: `ws.port` from `emulator_settings`, else from `config.ini`, else 2096), MariaDB, NGINX, PHP-FPM, Docker, Traefik, Fail2Ban and CrowdSec, the hotel site answering where Traefik sends it (127.0.0.1:85, or with a CMS on its own port that port, plus Octane on 127.0.0.1:85/client/; a redirect counts as an answer), disk (yellow from 80 %, red from 90 %), memory, load against the cores, the https certificate (yellow under 21 days, red under 7), the newest database backup in `/var/backups/all-in-1` (yellow when there is none or it is older than 7 days), pending (security) updates, a reboot the system asks for, the firewall, the clock (NTP) and the processor (red without SSSE3/SSE4.1, which the Octane CMS build needs; yellow when the rest of x86-64-v2 is missing; not shown on other architectures). **Emulator folder**: yellow when it holds what Octane-Emulator does not use, such as Polaris' files after the migration (the same list as **Clean up emulator folder**, with its count and size; its **Fix** runs that tool); left out while Polaris still runs. **Database schema**: the hotel database against every table and column the emulator reads (its schema contract), red with the missing ones (a migration never ran: restart the emulator), and yellow for tables the emulator's own migrations made that it no longer reads. Octane-Emulator carries its contract inside the program, so installing or updating it keeps a copy of that version's `contract.json` and its migrations' table statements in `/var/www/emulator/Emulator/schema/` (for a release from its source on GitHub, for a dev build from `/var/www/emulator-source`); Polaris' comes from its jar. Without that copy (an emulator installed before this, until **Update emulator** runs) the line is left out. A problem has a **Fix** button that runs the matching tool below (Restart emulator, Create full database backup, Update system, Enable firewall, Clean up emulator folder, ...), with its usual question and log. The check runs when the page opens and on **Check again**; nothing on the server is changed. See [Health check and History](#health-check-and-history) |
 | **Server status** | opens a page with only the live dashboard (**Back to the tools** at the bottom, or click **Tools** in the sidebar), refreshed every 2 seconds while it is on screen: CPU (with load and cores), memory (and swap), network in/out with a graph that scales between B/s, KB/s and MB/s, uptime, emulator running and players online, disks with how full they are, the users logged in on the server (`who`), and the git branch, commit, date and last change of the emulator, Octane, Octane-Renderer (and AtomCMS), with the emulator's JAR version and the Octane / Renderer package versions. The **Versions** panel also has an **Updates** column: when the page opens (and on **Check for updates**) every clone is fetched and the column says `up to date` or `3 new`, with the newest commit in the tooltip. Everything else is read from `/proc` in one short command per sample; nothing is installed on the server |
 | **Emulator & wired** | a live page about the emulator itself, without changing it: its CPU (% of one core and of the server), memory, threads and uptime. **Octane-Emulator**: the CPU of every room shard (`room-shard-N`, which cycle the rooms, their wired included); where the emulator's CPU goes per thread group (rooms and wired, game logic on the `hotel` thread, game connections, database clerks, images, other); and the rooms in the log's `slow room cycle worker= room= took_ms=` warnings and how often a shard `fell behind and dropped cycles` since the last start, with room names, slowest and total time, and the latest warnings. The hotel's own process is the one running in `/var/www/emulator/Emulator`, so a development server's emulator is not mixed in. CPU comes from `/proc/<pid>/task/*/stat`. **Polaris** (before the migration) is shown as before: JVM memory against `-Xmx`, the wired threads (coordinator, shards, heavy-rooms worker), `Slow wired task` warnings, and the full thread names from `jcmd Thread.print`, read only when new threads appear (a thread dump briefly pauses the JVM) |
 | **SSH terminal** | a command line on the server in the window, as the Tools login (root with your key): an xterm-compatible terminal (256 colours and truecolor, UTF-8, the alternate screen), so full-screen programs like `nano`, `vim` and `top` work. The terminal follows the window's size, keeps 5,000 lines of scrollback (wheel or Shift+PgUp), and selecting with the mouse + **Ctrl+Shift+C** copies; **Ctrl+Shift+V**, Shift+Insert or the middle button pastes (bracketed, so a pasted script does not run line by line); right-click has Copy / Paste / Select all / Clear scrollback; Ctrl + / − or **A− / A+** change the text size. The session keeps running while you look at other pages; `exit` ends it, **New session** starts another. Under it is the `ssh` command for an SSH client of your own (OpenSSH needs the key in OpenSSH format, PuTTY the `.ppk`) |
@@ -2431,6 +2455,7 @@ backup at the bottom. Without a login the server tools are greyed out, with a **
 | **Restart NGINX** | `nginx -t` first (a broken configuration is not restarted), then PHP-FPM 8.5 and NGINX; checks 127.0.0.1:85 |
 | **Restart Traefik** | `docker compose up -d --force-recreate` in `/opt/traefik`: a new container, with the newest downloaded image (a `docker restart` would keep the old one); the routes and certificates stay. Waits for port 80 |
 | **Restart all** | MariaDB, emulator, NGINX + PHP-FPM, Traefik, in that order |
+| **Clean up emulator folder** | Lists what in the emulator's folders Octane-Emulator does not use, for example Polaris' leftovers after the migration: in `/var/www/emulator/Emulator` everything but `octane-emulator`, `config.ini`, `config.example.ini`, `octane-emulator.source`, the start script `emulator`, `schema/`, `Assets/`, `backups/` (its database copies), `logging/` and the folders `config.ini` or `emulator_settings` name relative to it; in `/var/www/emulator`, while it is still Polaris' git clone (`.git`, `Database`), everything but `Emulator/`. After you confirm the list, it is packed into `/root/emulator-cleanup-<date>.tar.gz` (nothing is removed when that fails or `/root` has no room), then removed; `tar -xzf` on that archive in `/var/www/emulator` puts it back. The emulator keeps running. Not while Polaris still runs. |
 | **Fix visitor IPs** | for a hotel behind Cloudflare whose players show up with a Cloudflare address: gives Polaris (`ws.ip.header.trusted`), NGINX (`/etc/nginx/hotel-real-ip.conf`) and Traefik Cloudflare's current ranges and sets up the weekly refresh (`/var/scripts/CF_Refresh.sh`, `/etc/cron.d/cf-refresh`). Asks first: the emulator restarts when its setting changes, Traefik when its list changes. A hotel set up without Cloudflare gets the advice to run Web access again with Cloudflare on |
 | **Firewall rules** | the ufw rules in one dialog, in the order ufw checks them (the first match decides), with what each one is for (SSH from the Harden step, Cloudflare and Traefik from Web access, the websocket proxy) and which ones let this computer in over SSH. Tick rules to remove them, and add rules: ALLOW, LIMIT (rate limited, for SSH), DENY or REJECT, for a port, a list (80,443) or a range (27000:27015), TCP, UDP or both, from anywhere or from an address or network (**From my IP** fills in yours), with a comment. Deny and reject rules go to the top (`ufw prepend`) so they win over the allow rules. Save adds the new rules first and then removes the ticked ones. It refuses a change that would lock this computer out of SSH (the last rule that lets it in on an SSH port, or a deny rule that covers it), and allowing every port from anywhere. Works with ufw off too: the rules take effect when **Enable firewall** switches it on. **Sync Cloudflare IPs** (when the firewall lets only Cloudflare in) downloads Cloudflare's current ranges and makes the Cloudflare rules for 80/443 equal to them: new ranges are added, ranges Cloudflare dropped are removed (the weekly `CF_Refresh.sh` does the same). The Web access step sets the 80/443 rules again the next time it runs |
 | **Enable firewall** | switches ufw on with the Harden step's rules: when that step set them up they are switched on again, after checking that every SSH port (and the one you are connected on) is in them, so you cannot lock yourself out; on a server where it never ran, the same rules are set up (SSH rate limited, 80/443 for everyone or only Cloudflare's ranges, everything else closed) |
@@ -2443,12 +2468,12 @@ backup at the bottom. Without a login the server tools are greyed out, with a **
 | **Import Plus database** | a PlusEMU dump (such as Plus' fresh install) into the Polaris hotel database: the reverse of [plus-migrator](https://github.com/plus-emulator/plus-migrator). Choose **Furniture and catalog** or **Furniture only**. It uploads the `.sql` / `.sql.gz`, makes a safety backup (`<db>-before-plus-import-<time>.sql.gz`), stops the emulator, loads the dump into a staging database `plus_import` next to the hotel's, converts, drops the staging database and starts the emulator. See [Import Plus database](#import-plus-database) |
 | **Check multiheight** | compares every floor and wall furni in `items_base` that has a `multiheight` with the states of its `.hab` in `gamedata/furniture` (counted as the converter counts interaction modes: the first visualization with animations, its highest animation id + 1). It lists furni with **too many heights** (the last ones show no graphic, e.g. `0.8;2.0;3.0;4.0;5.0` for 4 states), a wrong `interaction_modes_count`, **too few heights** (states that cannot be reached; add the heights by hand, they are not in the `.hab`) and furni without a readable `.hab`. After a yes, too many heights are cut to one per state (the first heights stay) and `interaction_modes_count` is set to match, in one transaction that only changes rows still as they were read; then the emulator restarts. Needs Node.js on the server (installed with Octane) |
 | **Recover SQL password** | gives MariaDB's root a new random 32-character password (asks first) and saves it in `configuration/database/<server>/mariadb.txt`; a changed file is kept as `mariadb.txt.bak-<time>`. Changes `root@localhost` (its socket login stays) and `root@'%'` when it exists. When root cannot log in through the socket any more, MariaDB is restarted for a moment with `--skip-grant-tables --skip-networking` to change it and then started normally. Then it tests the new password over 127.0.0.1 and the socket. Without a saved file, the CMS and emulator accounts are read from AtomCMS' `.env` and the emulator's `config.ini`, so the new file is complete. The emulator and AtomCMS use their own accounts and are not affected |
-| **Check for updates** | Whether Octane-Emulator has a newer release (or, built from `dev`, new commits there), and a `git fetch` of Octane, Octane-Renderer, Octane CMS and AtomCMS, and per clone how many commits a `git pull` would bring in, with the newest one. The commits are counted against the branch chosen in **Settings → Repository branches**, not against the branch the clone happens to be on, so a clone still on `main` while `dev` is chosen reports what `dev` has and says `main → dev`. AtomCMS has no choice and is counted against its own branch. A fetch only fills the remote branches: no file on the server is changed and the hotel keeps running. The same check runs by itself right after you log in here, and again after an update, so **Update emulator** and **Update Octane** say `3 new commit(s)` or `up to date` before you press them |
+| **Check for updates** | Whether Octane-Emulator has a newer release (or, built from `dev`, how many commits the `dev` branch has after the one the running program was built from: that commit is shown on the dashboard, in the tip of its chip, on the Update emulator tile and in the line under the update tiles, `since abc1234 of 2026-12-01 10:20`; the source folder may be at another commit after a failed build), and a `git fetch` of Octane, Octane-Renderer, Octane CMS and AtomCMS, and per clone how many commits a `git pull` would bring in, with the newest one. The commits are counted against the branch chosen in **Settings → Repository branches**, not against the branch the clone happens to be on, so a clone still on `main` while `dev` is chosen reports what `dev` has and says `main → dev`. AtomCMS has no choice and is counted against its own branch. A fetch only fills the remote branches: no file on the server is changed and the hotel keeps running. The same check runs by itself right after you log in here, and again after an update, so **Update emulator** and **Update Octane UI** say `3 new commit(s)` or `up to date` before you press them |
 | **Update system** | `apt-get update`, `upgrade` and `dist-upgrade` (changed configuration files are kept); says when a reboot is needed. The dashboard's **Operating system** row shows the pending updates and runs this tool |
-| **Update emulator** | Octane-Emulator's newest release (**main** in **Settings → Repository branches**), downloaded and checked against its SHA-256 when it is newer than the one installed, or the newest commit of its `dev` branch built on the server (**dev**); settings the new `config.example.ini` has and your `config.ini` lacks are added to it with the example's value (your values stay, a `.bak-<date>` copy is made); then a restart, and the result shows old → new version. It also points `items.figuredata.path` at the gamedata layout's FigureData.json (unless you set an `http(s)://` address there; see step 6 of the Octane step). Nothing new: nothing is downloaded or built, and the emulator restarts only when `config.ini` got new settings or that path changed. While Polaris still runs the hotel it asks to migrate first |
-| **Update Octane** | `git pull` of Octane-Renderer and Octane, both on the branch chosen in **Settings → Repository branches** (a clone on another branch is switched over first), then in both `rm -rf node_modules` and `yarn install` with the repository's `yarn.lock` (immutable: the versions CI tested), then the configuration for the site (keeps AtomCMS' `/client` layout), `yarn build` and a test. The configuration step adds the settings a newer `config.example/` has and your `config/*.jsonc` lack (see step 11) |
+| **Update emulator** | Octane-Emulator's newest release (**main** in **Settings → Repository branches**), downloaded and checked against its SHA-256 when it is newer than the one installed, or the newest commit of its `dev` branch built on the server (**dev**); settings the new `config.example.ini` has and your `config.ini` lacks are added to it with the example's value (your values stay, a `.bak-<date>` copy is made); then a restart, and the result shows old → new version. It also points `items.figuredata.path` at the gamedata layout's FigureData.json (unless you set an `http(s)://` address there; see step 6 of the Octane UI step). Nothing new: nothing is downloaded or built, and the emulator restarts only when `config.ini` got new settings or that path changed. While Polaris still runs the hotel it asks to migrate first |
+| **Update Octane UI** | `git pull` of Octane-Renderer and Octane, both on the branch chosen in **Settings → Repository branches** (a clone on another branch is switched over first), then in both `rm -rf node_modules` and `yarn install` with the repository's `yarn.lock` (immutable: the versions CI tested), then the configuration for the site (keeps AtomCMS' `/client` layout), `yarn build` and a test. The configuration step adds the settings a newer `config.example/` has and your `config/*.jsonc` lack (see step 11) |
 | **Refresh client cache** | `gamedata.version` set to the current Unix time (see the dashboard): every player's client loads the gamedata again at its next start. Also on the dashboard, and done by itself after deploying assets and updating Octane or the emulator |
-| **Sync Octane configuration** | Without a `git pull` or a build: fetches the newest `config.example.jsonc` and `config.example/` of Octane's branch (`git fetch` and `git archive`; the code on the server does not change), adds the settings they have and your `config/*.jsonc` lack (also new fields inside a setting that is an object, such as a new `catalog.links` entry), updates a setting still at a default Octane has since changed (a value an older example had, found in Octane's git history; a value you chose stays), rewrites a comment Octane reworded (when yours is still one an older example had; comments you wrote stay), takes out a setting Octane dropped that you never changed (only one no code reads any more, by Octane's `configuration-keys.json`; older names the client still reads stay), does the same for `UITexts.jsonc` (new texts come in, texts and comments you never changed take Octane's new wording, texts Octane dropped that you never changed are taken out, in the language it was installed in) and for `client-mode.json` and, on the old layout, `renderer-config.json` and `ui-config.json` (changed defaults; a setting Octane dropped that you never changed and the code of Octane, and for the old layout's files also of Octane-Renderer, no longer names is taken out), and adds any file `config.example.jsonc` lists that `config.jsonc` lacks, then copies the configuration to `dist/configuration`, so players get it when they reload the hotel. Your own values, comments and settings stay; a changed file is kept as `.bak-<time>` |
+| **Sync Octane UI configuration** | Without a `git pull` or a build: fetches the newest `config.example.jsonc` and `config.example/` of Octane's branch (`git fetch` and `git archive`; the code on the server does not change), adds the settings they have and your `config/*.jsonc` lack (also new fields inside a setting that is an object, such as a new `catalog.links` entry), updates a setting still at a default Octane has since changed (a value an older example had, found in Octane's git history; a value you chose stays), rewrites a comment Octane reworded (when yours is still one an older example had; comments you wrote stay), takes out a setting Octane dropped that you never changed (only one no code reads any more, by Octane's `configuration-keys.json`; older names the client still reads stay), does the same for `UITexts.jsonc` (new texts come in, texts and comments you never changed take Octane's new wording, texts Octane dropped that you never changed are taken out, in the language it was installed in) and for `client-mode.json` and, on the old layout, `renderer-config.json` and `ui-config.json` (changed defaults; a setting Octane dropped that you never changed and the code of Octane, and for the old layout's files also of Octane-Renderer, no longer names is taken out), and adds any file `config.example.jsonc` lists that `config.jsonc` lacks, then copies the configuration to `dist/configuration`, so players get it when they reload the hotel. Your own values, comments and settings stay; a changed file is kept as `.bak-<time>` |
 | **Update Octane CMS** | `git pull` in `/var/www/octane-cms` on the branch chosen in **Settings → Repository branches** (main or dev; a clone on another branch is switched over first), `.env` brought in line with the new `.env.example` (new settings added, this server's paths such as `AVATAR_*` filled in where empty, then checked; see [Octane CMS](#octane-cms)), `npm install`, `npm run build`, a restart of the `octane-cms` service and a test. Octane and the emulator are not touched |
 | **Update AtomCMS** | `git pull` in `/var/www/atomcms`, `composer install`, `php artisan migrate` (an installed AtomCMS only runs the new migrations; its settings and the hotel name stay) and the theme build. Octane is not touched |
 | **Update Traefik** | `docker compose pull` and `up -d` in `/opt/traefik`: the newest `traefik:v3` image, and a restart only when it changed (routes, settings and certificates stay; the players are disconnected for a few seconds). When Docker Hub does not answer nothing is changed, and it says so (also for Gitea and CrowdSec) |

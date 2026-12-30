@@ -9,6 +9,7 @@ use aio_core::config_dir;
 use aio_core::layout::{AtomCmsPresence, ROOT_ACCOUNT};
 use aio_core::settings::{self as core_settings, LayoutProfile, BRANCH_CHOICES, DEFAULT_LAYOUT_PROFILE, HOTEL_LOOK, PROFESSIONAL_LOOK};
 use aio_core::{GamedataLayout, InstallerSettings, ServerLayout};
+use aio_remote::emulator;
 use aio_remote::server_users::{self, ServerUser};
 use aio_remote::{Server, ServerLogin};
 use eframe::egui::{self, RichText};
@@ -33,6 +34,8 @@ fn banner(kind: ResultKind, heading: &str, message: &str) -> Banner {
 struct Inbox {
     /// The users of the server, for the login they were read from.
     users: Option<(usize, Result<Vec<ServerUser>, String>)>,
+    /// What the emulator runs, for the login it was read from.
+    build: Option<(usize, Option<String>)>,
     /// "Create a new user": the chosen account and what to show.
     account: Option<(String, Banner, bool)>,
     layout_result: Option<Banner>,
@@ -154,6 +157,8 @@ pub struct SettingsView {
     import_result: Banner,
 
     inbox: Arc<Mutex<Inbox>>,
+    /// What the logged-in server's emulator runs, read once per login: the login, and the line under its branch.
+    build: Option<(usize, Option<String>)>,
 }
 
 fn session_id(server: &Option<Arc<dyn Server>>) -> Option<usize> {
@@ -178,9 +183,9 @@ fn encryption_banner(outcome: aio_remote::octane::WsEncryption, host: &str) -> B
         On => banner(ResultKind::Success, t("Saved"), &tf("The game connection on {host} is encrypted and signed; players get it when they reload the hotel.", &h)),
         Off => banner(ResultKind::Success, t("Saved"), &tf("The game connection on {host} is not encrypted.", &h)),
         OffHttp => banner(ResultKind::Warning, t("Saved"), &tf("{host} is on http: browsers only encrypt on an https page, so it stays off. Put the hotel on https (Web access) first.", &h)),
-        OffOldClient => banner(ResultKind::Warning, t("Saved"), &tf("Octane on {host} has no websocket encryption yet, so it stays off: Update Octane, then change it again.", &h)),
-        NoClient => banner(ResultKind::Info, t("Saved"), &tf("Octane is not installed on {host}: its install uses this.", &h)),
-        NoEmulator => banner(ResultKind::Info, t("Saved"), &tf("The emulator on {host} is not set up yet: the Octane step sets it once it is.", &h)),
+        OffOldClient => banner(ResultKind::Warning, t("Saved"), &tf("Octane UI on {host} has no websocket encryption yet, so it stays off: Update Octane UI, then change it again.", &h)),
+        NoClient => banner(ResultKind::Info, t("Saved"), &tf("Octane UI is not installed on {host}: its install uses this.", &h)),
+        NoEmulator => banner(ResultKind::Info, t("Saved"), &tf("The emulator on {host} is not set up yet: the Octane UI step sets it once it is.", &h)),
     }
 }
 
@@ -218,6 +223,7 @@ impl SettingsView {
             paste: String::new(),
             import_result: None,
             inbox: Arc::new(Mutex::new(Inbox::default())),
+            build: None,
         };
         view.show_layout(&settings.layout_of(view.profile.as_deref()));
         view.reload();
@@ -311,8 +317,36 @@ impl SettingsView {
         });
     }
 
+    /// Reads what the emulator runs once per login, for the line under its branch.
+    fn load_build(&mut self, shared: &Shared) {
+        let session = shared.session();
+        let Some(id) = session_id(&session) else {
+            self.build = None;
+            return;
+        };
+        if self.build.as_ref().is_some_and(|(for_id, _)| *for_id == id) {
+            return;
+        }
+        self.build = Some((id, None));
+        let server = session.unwrap();
+        let inbox = self.inbox.clone();
+        shared.spawn(async move {
+            let line = match emulator::running_build(&*server).await {
+                Ok(Some((source, built))) => Some(tf("On this server: Octane-Emulator {version}.", &[("version", &super::emulator::version_label(&source, built.as_deref()))])),
+                Ok(None) => None,
+                Err(error) => Some(tf("Could not read what the emulator runs: {error}", &[("error", &error.to_string())])),
+            };
+            inbox.lock().build = Some((id, line));
+        });
+    }
+
     fn take_inbox(&mut self, shared: &Shared) {
         let mut inbox = self.inbox.lock();
+        if let Some((id, line)) = inbox.build.take() {
+            if self.build.as_ref().is_some_and(|(for_id, _)| *for_id == id) {
+                self.build = Some((id, line));
+            }
+        }
         if let Some((id, result)) = inbox.users.take() {
             if self.users_for == Some(id) {
                 match result {
@@ -652,7 +686,7 @@ impl SettingsView {
                 ui.end_row();
             };
             row(ui, t("Emulator logs"), &mut layout.logs, "/var/log/emu");
-            row(ui, "Octane", &mut layout.octane, "/var/www/Octane");
+            row(ui, "Octane UI", &mut layout.octane, aio_core::layout::OCTANE_FOLDER);
             row(ui, "Octane-Renderer", &mut layout.renderer, "/var/www/Octane-Renderer");
             row(ui, t("Gamedata (assets, served on /gamedata)"), &mut layout.gamedata, "/var/www/gamedata");
             row(ui, "AtomCMS", &mut layout.atom, "/var/www/atomcms");
@@ -1123,7 +1157,7 @@ impl SettingsView {
             ui,
             palette,
             t("Game connection"),
-            t("Encrypts the websocket between Octane and Polaris, with a hello signed by Polaris' key that the client checks against the key pinned in its configuration. Only on an https hotel (browsers only encrypt on a secure page) with an Octane that has it. Set by the Octane step; a change here while logged in is set at once, and restarts the emulator when Polaris' settings change (players are disconnected for a moment)."),
+            t("Encrypts the websocket between Octane UI and Polaris, with a hello signed by Polaris' key that the client checks against the key pinned in its configuration. Only on an https hotel (browsers only encrypt on a secure page) with an Octane UI that has it. Set by the Octane UI step; a change here while logged in is set at once, and restarts the emulator when Polaris' settings change (players are disconnected for a moment)."),
         );
         let mut on = !InstallerSettings::load().ws_encryption_off;
         if ui.checkbox(&mut on, t("Encrypt the game connection, signed (recommended)")).changed() {
@@ -1143,7 +1177,7 @@ impl SettingsView {
                     *result.lock() = done;
                 });
             } else {
-                *self.encryption_result.lock() = banner(ResultKind::Success, t("Saved"), t("The Octane step sets it (or log in and change it again to set it at once)."));
+                *self.encryption_result.lock() = banner(ResultKind::Success, t("Saved"), t("The Octane UI step sets it (or log in and change it again to set it at once)."));
             }
         }
         let result = self.encryption_result.lock().clone();
@@ -1165,6 +1199,11 @@ impl SettingsView {
                     ui.selectable_value(&mut self.branches[i], choice.branch, branch_text(choice.branch, choice.caption));
                 }
             });
+            if component.2 == emulator::OCTANE_EMULATOR {
+                if let Some((_, Some(line))) = &self.build {
+                    ui.label(RichText::new(line).size(12.0).color(palette.subtle));
+                }
+            }
         }
         if ui.add(widgets::primary_button(t("Save"))).clicked() {
             let mut settings = InstallerSettings::load();
@@ -1274,6 +1313,7 @@ impl SettingsView {
         ui.add_space(18.0);
         widgets::card(ui, palette, margin, |ui| self.layout_card(ui, palette, shared));
         ui.add_space(18.0);
+        self.load_build(shared);
         widgets::card(ui, palette, margin, |ui| self.branches_card(ui, palette));
         ui.add_space(18.0);
         widgets::card(ui, palette, margin, |ui| self.octane_cms_card(ui, palette, shared));
