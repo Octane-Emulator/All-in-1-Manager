@@ -928,6 +928,13 @@ impl App {
                             ),
                         };
                         ui.label(RichText::new(text).size(12.0).color(palette.muted));
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("·").size(12.0).color(palette.subtle));
+                        ui.add_space(10.0);
+                        // On a layer above every pop-up (dialogs, the login, editors), so the links stay visible and
+                        // clickable while one covers the window.
+                        let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("footer-links"));
+                        ui.scope_builder(egui::UiBuilder::new().layer_id(layer), |ui| crate::views::about::footer_links(ui, palette));
                     });
                 });
             });

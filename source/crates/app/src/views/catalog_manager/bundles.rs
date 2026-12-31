@@ -14,6 +14,7 @@ use super::{small, Action, Ctl, State, Status, FIELD_HEIGHT};
 use crate::gui::theme::Palette;
 use crate::gui::widgets;
 use crate::i18n::{t, tf};
+use crate::views::multi_sort::{self, Sort};
 
 /// The bundle being edited: as loaded and as edited, with what is needed to show its contents.
 #[derive(Clone)]
@@ -91,6 +92,67 @@ pub(super) struct BundlesTab {
     pub add: Option<AddWindow>,
     /// The image window: which picture, and its filter.
     pub picture: Option<(Picture, String)>,
+    /// The sort window of the contents (Some while it is open), and the keys it chose last.
+    pub sort: Option<Sort<EntryKey>>,
+    pub last_sort: Option<Sort<EntryKey>>,
+}
+
+/// What a bundle's contents can be sorted on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EntryKey {
+    Name,
+    ClassName,
+    Kind,
+    Count,
+    Id,
+}
+
+impl EntryKey {
+    const ALL: [EntryKey; 5] = [EntryKey::Name, EntryKey::ClassName, EntryKey::Kind, EntryKey::Count, EntryKey::Id];
+}
+
+impl multi_sort::Field for EntryKey {
+    fn label(self) -> &'static str {
+        match self {
+            EntryKey::Name => t("Name (furnidata)"),
+            EntryKey::ClassName => t("Furni class name"),
+            EntryKey::Kind => t("Furni or offer"),
+            EntryKey::Count => t("How many"),
+            EntryKey::Id => t("Furni or offer id"),
+        }
+    }
+
+    fn directions(self) -> [&'static str; 2] {
+        match self {
+            EntryKey::Name | EntryKey::ClassName => multi_sort::alphabetical(),
+            EntryKey::Kind => [t("furni first"), t("offers first")],
+            EntryKey::Count | EntryKey::Id => multi_sort::numeric(),
+        }
+    }
+}
+
+/// The contents in the order of `sort` (equal ones keep their order): by the name and class name of the furni, or of an
+/// offer's first furni.
+fn sorted_entries(editor: &Editor, entries: &[Entry], sort: &Sort<EntryKey>) -> Vec<Entry> {
+    let furni_of = |entry: &Entry| match *entry {
+        Entry::Furni { id, .. } => Some(id),
+        Entry::Offer { id, .. } => editor.offers.get(&id).and_then(|o| bundle_admin::furni_ids(&o.item_ids).first().copied()),
+    };
+    let name = |entry: &Entry| match (*entry, furni_of(entry)) {
+        (_, Some(id)) => editor.furni_name(id),
+        (Entry::Offer { id, .. }, None) => editor.offers.get(&id).map(|o| o.name.clone()).unwrap_or_default(),
+        _ => String::new(),
+    };
+    let class = |entry: &Entry| furni_of(entry).and_then(|id| editor.furni.get(&id)).map(|f| f.item_name.clone()).unwrap_or_default();
+    let mut sorted = entries.to_vec();
+    sort.apply(&mut sorted, |a, b, key| match key {
+        EntryKey::Name => multi_sort::text(&name(a), &name(b)),
+        EntryKey::ClassName => multi_sort::text(&class(a), &class(b)),
+        EntryKey::Kind => matches!(a, Entry::Offer { .. }).cmp(&matches!(b, Entry::Offer { .. })),
+        EntryKey::Count => a.count().cmp(&b.count()),
+        EntryKey::Id => a.id().cmp(&b.id()),
+    });
+    sorted
 }
 
 fn currency_name(points_type: i64) -> String {
@@ -522,7 +584,25 @@ fn settings(ui: &mut egui::Ui, palette: &Palette, s: &mut State, images: &mut Fr
     let mut entries = editor.entries();
     let mut changed = false;
 
-    ui.label(RichText::new(t("What is in it")).size(14.0).strong());
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(t("What is in it")).size(14.0).strong());
+        if ui.add_enabled(entries.len() > 1, small(t("Sort ..."))).on_hover_text(t("Sort the contents on up to 3 keys; Save keeps the order.")).clicked() {
+            s.bundles.sort = Some(s.bundles.last_sort.unwrap_or(Sort::of(&[(EntryKey::Name, false)])));
+        }
+    });
+    if let Some(mut sort) = s.bundles.sort.take() {
+        let title = tf("Sort the {count} parts of the bundle", &[("count", &entries.len().to_string())]);
+        match multi_sort::window(ui.ctx(), palette, "bundle-contents", &title, &title, &EntryKey::ALL, &mut sort, s.busy) {
+            multi_sort::Outcome::Open => s.bundles.sort = Some(sort),
+            multi_sort::Outcome::Close => {}
+            multi_sort::Outcome::Apply(sort) => {
+                entries = sorted_entries(editor, &entries, &sort);
+                changed = true;
+                s.bundles.last_sort = Some(sort);
+                s.status = Status::ok(tf("The bundle's contents are sorted: {sort}. Save to keep the order.", &[("sort", &sort.describe())]));
+            }
+        }
+    }
     let mut remove = None;
     let mut swap = None;
     let count = entries.len();
@@ -696,7 +776,7 @@ fn add_window(ctx: &egui::Context, palette: &Palette, s: &mut State, images: &mu
     let Some(add) = s.bundles.add.as_mut() else { return };
     let title = if add.kind == AddKind::Furni { t("Add furni") } else { t("Add an offer") };
     let mut open = true;
-    let mut chosen: Option<Entry> = None;
+    let mut chosen: Vec<Entry> = Vec::new();
     egui::Window::new(title).id(egui::Id::new("bundle-add")).open(&mut open).collapsible(false).resizable(false).default_width(520.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
         let hint = if add.kind == AddKind::Furni { t("Name, class name or items_base id") } else { t("Offer name or id") };
         ui.horizontal(|ui| {
@@ -708,6 +788,20 @@ fn add_window(ctx: &egui::Context, palette: &Palette, s: &mut State, images: &mu
         });
         if add.kind == AddKind::Offer {
             widgets::muted(ui, palette, t("The bundle follows the offer: what it sells, as often as you set."), 11.5);
+        }
+        // Everything the search found at once (an offer never the bundle itself).
+        let own = s.bundles.editor.as_ref().map(|e| e.offer.id).unwrap_or(0);
+        let found: Vec<Entry> = match add.kind {
+            AddKind::Furni => add.furni.iter().flatten().map(|f| Entry::Furni { id: f.id, amount: Some(1) }).collect(),
+            AddKind::Offer => add.offers.iter().flatten().filter(|o| o.id != own).map(|o| Entry::Offer { id: o.id, times: None }).collect(),
+        };
+        if found.len() > 1 && ui.add(small(&tf("Add all found ({count})", &[("count", &found.len().to_string())]))).clicked() {
+            if let (AddKind::Furni, Some(list), Some(e)) = (add.kind, add.furni.as_ref(), s.bundles.editor.as_mut()) {
+                for furni in list {
+                    e.furni.insert(furni.id, furni.clone());
+                }
+            }
+            chosen = found;
         }
         ui.add_space(4.0);
         egui::ScrollArea::vertical().max_height(320.0).min_scrolled_height(320.0).auto_shrink([false, false]).show(ui, |ui| match add.kind {
@@ -725,7 +819,7 @@ fn add_window(ctx: &egui::Context, palette: &Palette, s: &mut State, images: &mu
                                 widgets::muted(ui, palette, &format!("{} · #{}", furni.item_name, furni.id), 11.0);
                             });
                             if ui.add(small(t("Add"))).clicked() {
-                                chosen = Some(Entry::Furni { id: furni.id, amount: Some(1) });
+                                chosen = vec![Entry::Furni { id: furni.id, amount: Some(1) }];
                                 if let Some(e) = s.bundles.editor.as_mut() {
                                     e.furni.insert(furni.id, furni.clone());
                                 }
@@ -738,7 +832,6 @@ fn add_window(ctx: &egui::Context, palette: &Palette, s: &mut State, images: &mu
                 None => widgets::muted(ui, palette, t("Search for an offer."), 12.0),
                 Some(list) if list.is_empty() => widgets::muted(ui, palette, t("No offer found."), 12.0),
                 Some(list) => {
-                    let own = s.bundles.editor.as_ref().map(|e| e.offer.id).unwrap_or(0);
                     for offer in list {
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
@@ -749,7 +842,7 @@ fn add_window(ctx: &egui::Context, palette: &Palette, s: &mut State, images: &mu
                             if offer.id == own {
                                 widgets::muted(ui, palette, t("This bundle"), 11.5);
                             } else if ui.add(small(t("Add"))).clicked() {
-                                chosen = Some(Entry::Offer { id: offer.id, times: None });
+                                chosen = vec![Entry::Offer { id: offer.id, times: None }];
                             }
                         });
                     }
@@ -757,14 +850,9 @@ fn add_window(ctx: &egui::Context, palette: &Palette, s: &mut State, images: &mu
             },
         });
     });
-    if let Some(entry) = chosen {
+    if !chosen.is_empty() {
         if let Some(e) = s.bundles.editor.as_mut() {
-            let mut entries = e.entries();
-            // The same furni or offer again: one more of it.
-            match entries.iter_mut().find(|x| std::mem::discriminant(*x) == std::mem::discriminant(&entry) && x.id() == entry.id()) {
-                Some(existing) => *existing = existing.with_count(existing.count() + 1),
-                None => entries.push(entry),
-            }
+            let entries = with_added(e.entries(), &chosen);
             e.set_entries(&entries);
         }
         actions.push(Action::ResolveBundle);
@@ -772,6 +860,17 @@ fn add_window(ctx: &egui::Context, palette: &Palette, s: &mut State, images: &mu
     if !open {
         s.bundles.add = None;
     }
+}
+
+/// The contents with `added` put in: one already in it counts once more, a new one goes at the end.
+fn with_added(mut entries: Vec<Entry>, added: &[Entry]) -> Vec<Entry> {
+    for entry in added {
+        match entries.iter_mut().find(|x| std::mem::discriminant(*x) == std::mem::discriminant(entry) && x.id() == entry.id()) {
+            Some(existing) => *existing = existing.with_count(existing.count() + 1),
+            None => entries.push(*entry),
+        }
+    }
+    entries
 }
 
 /// The window that chooses a page picture from the catalogue images (`c_images/catalogue/*.gif`) of this computer
@@ -828,5 +927,18 @@ fn picture_window(ctx: &egui::Context, palette: &Palette, s: &mut State, images:
         s.bundles.picture = None;
     } else {
         s.bundles.picture = Some((which, filter));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adding_all_found_counts_the_ones_already_in() {
+        let entries = vec![Entry::Furni { id: 1, amount: Some(1) }, Entry::Offer { id: 1, times: None }];
+        let added = [Entry::Furni { id: 1, amount: Some(1) }, Entry::Furni { id: 2, amount: Some(1) }, Entry::Offer { id: 5, times: None }];
+        let result = with_added(entries, &added);
+        assert_eq!(result, [Entry::Furni { id: 1, amount: Some(2) }, Entry::Offer { id: 1, times: None }, Entry::Furni { id: 2, amount: Some(1) }, Entry::Offer { id: 5, times: None }]);
     }
 }
