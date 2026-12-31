@@ -33,6 +33,63 @@ impl AboutView {
     }
 }
 
+/// The program's GitHub addresses: its home, its releases (the download) and its issues.
+pub fn project_urls() -> [(String, String); 3] {
+    let home = format!("https://github.com/{}", update::REPOSITORY);
+    [
+        (format!("github.com/{}", update::REPOSITORY), home.clone()),
+        (t("Releases").to_string(), update::download_page()),
+        (t("Report a problem").to_string(), format!("{home}/issues")),
+    ]
+}
+
+/// The window's footer, on every page: the version and short links to GitHub. Laid out right to left, so the parts
+/// are added in reverse.
+pub fn footer_links(ui: &mut egui::Ui, palette: &Palette) {
+    let mut parts = short_links(palette);
+    parts.reverse();
+    add_parts(ui, parts);
+}
+
+/// The version (no address) and the three links: GitHub, Releases, Report a problem.
+fn short_links(palette: &Palette) -> Vec<(RichText, Option<String>)> {
+    let [home, releases, issues] = project_urls();
+    vec![
+        (RichText::new(tf("All-in-1 Manager {version}", &[("version", update::CURRENT_VERSION)])).size(12.0).color(palette.subtle), None),
+        (RichText::new("GitHub").size(12.0), Some(home.1)),
+        (RichText::new(releases.0).size(12.0), Some(releases.1)),
+        (RichText::new(t("Report a problem")).size(12.0), Some(issues.1)),
+    ]
+}
+
+fn add_parts(ui: &mut egui::Ui, parts: Vec<(RichText, Option<String>)>) {
+    for (text, url) in parts {
+        match url {
+            Some(url) => {
+                if ui.link(text).on_hover_text(&url).clicked() {
+                    crate::gui::open_url(&url);
+                }
+            }
+            None => {
+                ui.label(text);
+            }
+        }
+        ui.add_space(6.0);
+    }
+}
+
+/// Where the program lives now: its code, releases and issues.
+pub fn project_links(ui: &mut egui::Ui) {
+    ui.horizontal_wrapped(|ui| {
+        for (label, url) in project_urls() {
+            if ui.link(RichText::new(label).size(12.5)).on_hover_text(&url).clicked() {
+                crate::gui::open_url(&url);
+            }
+            ui.add_space(10.0);
+        }
+    });
+}
+
 impl View for AboutView {
     fn show(&mut self, ui: &mut egui::Ui, palette: &Palette, shared: &Shared) {
         widgets::card(ui, palette, egui::Margin::same(20), |ui| {
@@ -60,7 +117,9 @@ impl View for AboutView {
                 }
             });
             ui.add_space(4.0);
-            widgets::muted(ui, palette, t("Installs a full hotel server (Polaris Emulator, Octane UI and Octane Renderer) on an Ubuntu Server or Debian machine over SSH."), 13.0);
+            widgets::muted(ui, palette, t("Installs a full hotel server (Octane-Emulator, Octane UI and Octane Renderer) on an Ubuntu Server or Debian machine over SSH."), 13.0);
+            ui.add_space(8.0);
+            project_links(ui);
             ui.add_space(12.0);
             ui.label(RichText::new(t("CREDITS")).size(11.0).strong().color(palette.muted));
             for (who, what) in CREDITS {

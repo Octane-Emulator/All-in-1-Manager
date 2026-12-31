@@ -21,6 +21,8 @@ use aio_remote::Server;
 use eframe::egui::{self, RichText};
 use parking_lot::Mutex;
 
+use super::catalog_explorer::{sorted_pages, PageKey, PageSort};
+use super::multi_sort::{self, Sort};
 use super::sql_editor::login::{self, Outcome, Prompt};
 use crate::gui::dialogs::Choice;
 use crate::gui::theme::Palette;
@@ -52,6 +54,7 @@ enum Tab {
     Bundles,
     Limited,
     Vouchers,
+    Pages,
     Checks,
     History,
     Backups,
@@ -101,6 +104,9 @@ struct State {
     limited: Option<Vec<LimitedSeries>>,
     limited_sizes: std::collections::HashMap<i64, i64>,
     limited_search: String,
+    /// The order of the limited list (None: as loaded), and its sort window while open.
+    limited_sort: Option<Sort<LimitedKey>>,
+    limited_sort_open: Option<Sort<LimitedKey>>,
     /// The vouchers (None until the tab is opened), the one shown as loaded and as edited, its uses, the search, and
     /// the code generator's prefix, length and count.
     vouchers: Option<Vec<Voucher>>,
@@ -119,6 +125,12 @@ struct State {
     /// as a hotel whose furni are all there.
     assets_read: bool,
     duplicates_ticked: std::collections::HashSet<i64>,
+    /// The order of the duplicate offers (None: as found), and its sort window while open.
+    duplicates_sort: Option<Sort<DuplicateKey>>,
+    duplicates_sort_open: Option<Sort<DuplicateKey>>,
+    /// The order of the problems in each kind of the health check (None: as found), and its sort window while open.
+    health_sort: Option<Sort<ProblemKey>>,
+    health_sort_open: Option<Sort<ProblemKey>>,
     /// The Backups tab: the backups on the server (None until it is opened) and the label for a new one.
     backups: Option<Vec<CatalogBackup>>,
     /// The History tab: the latest operations (None until it is opened; Some(None) when the database has no history).
@@ -136,6 +148,13 @@ struct State {
     database: String,
     subtitle: String,
     pages: Vec<Page>,
+    /// The Pages tab: which catalogue, the Builders Club pages (None until shown), the search, the heading whose
+    /// pages are being sorted (with its catalogue and keys), and the keys chosen last.
+    order_cat: Catalogue,
+    bc_pages: Option<Vec<Page>>,
+    order_search: String,
+    order_form: Option<(Catalogue, i64, PageSort)>,
+    last_order: Option<PageSort>,
     busy: bool,
     /// Saved since the last publish: the hotel still shows the old catalogue.
     unpublished: bool,
@@ -276,6 +295,11 @@ impl Ctl {
             Tab::Bundles => {}
             Tab::Limited => self.load_limited().await,
             Tab::Vouchers => self.load_vouchers(None).await,
+            Tab::Pages => {
+                if self.lock().order_cat == Catalogue::Builders {
+                    self.load_bc_pages().await;
+                }
+            }
             Tab::Checks => self.load_checks().await,
             Tab::History => self.load_history().await,
             Tab::Backups => self.load_backups().await,
@@ -297,6 +321,52 @@ impl Ctl {
                 Err(error) => s.status = Status::error(error.to_string()),
             }
         });
+    }
+
+    async fn load_bc_pages(&self) {
+        let Some((generation, session, database)) = self.session() else { return };
+        self.with(generation, |s| s.busy = true);
+        let loaded = catalog_admin::load_pages(&session, &database, Catalogue::Builders).await;
+        self.with(generation, |s| {
+            s.busy = false;
+            match loaded {
+                Ok(pages) => s.bc_pages = Some(pages),
+                Err(error) => s.status = Status::error(error.to_string()),
+            }
+        });
+    }
+
+    /// Numbers the pages under a heading again in the order of the keys, in one transaction (History undoes it).
+    async fn sort_pages(self, cat: Catalogue, parent: i64, sort: PageSort) {
+        let Some((generation, session, database)) = self.session() else { return };
+        let (order, caption) = {
+            let s = self.lock();
+            let pages = if cat == Catalogue::Builders { s.bc_pages.clone().unwrap_or_default() } else { s.pages.clone() };
+            (sorted_pages(&pages, parent, &sort), heading_name(&pages, parent))
+        };
+        if order.len() < 2 {
+            return;
+        }
+        self.with(generation, |s| s.busy = true);
+        let result = catalog_admin::order_pages(&session, &database, cat, parent, &order).await;
+        self.with(generation, |s| {
+            s.busy = false;
+            match result {
+                Ok(_) => {
+                    s.status = Status::ok(tf(
+                        "The {count} pages under {page} are sorted: {sort}. Publish to show it in the hotel; History can undo it.",
+                        &[("count", &order.len().to_string()), ("page", &caption), ("sort", &sort.describe())],
+                    ));
+                    s.unpublished = true;
+                }
+                Err(error) => s.status = Status::error(error.to_string()),
+            }
+        });
+        if cat == Catalogue::Builders {
+            self.load_bc_pages().await;
+        } else {
+            self.load_pages().await;
+        }
     }
 
     async fn load_featured(&self) {
@@ -1041,6 +1111,8 @@ enum Action {
     RemoveGift(i64),
     SaveGifts,
     LoadLimited,
+    LoadBcPages,
+    SortPages { cat: Catalogue, parent: i64, sort: PageSort },
     ChangeLimited(i64, LimitedAction),
     LoadVouchers,
     VoucherUses(i64),
@@ -1126,6 +1198,8 @@ impl View for CatalogManagerView {
                 Action::RemoveGift(id) => ctl.spawn(move |c| c.remove_gift(id)),
                 Action::SaveGifts => ctl.spawn(|c| c.save_gifts()),
                 Action::LoadLimited => ctl.spawn(|c| async move { c.load_limited().await }),
+                Action::LoadBcPages => ctl.spawn(|c| async move { c.load_bc_pages().await }),
+                Action::SortPages { cat, parent, sort } => ctl.spawn(move |c| c.sort_pages(cat, parent, sort)),
                 Action::ChangeLimited(offer_id, action) => ctl.spawn(move |c| c.change_limited(offer_id, action)),
                 Action::LoadVouchers => ctl.spawn(|c| async move { c.load_vouchers(None).await }),
                 Action::VoucherUses(id) => ctl.spawn(move |c| async move { c.load_voucher_uses(id).await }),
@@ -1203,7 +1277,7 @@ fn header(ui: &mut egui::Ui, palette: &Palette, s: &mut State, shared: &Shared, 
 
 fn body(ui: &mut egui::Ui, palette: &Palette, s: &mut State, images: &mut FrontImages, actions: &mut Vec<Action>) {
     ui.horizontal(|ui| {
-        for (tab, label) in [(Tab::FrontPage, t("Front page")), (Tab::ClubGifts, t("Club gifts")), (Tab::Bundles, t("Bundles")), (Tab::Limited, t("Limited")), (Tab::Vouchers, t("Vouchers")), (Tab::Checks, t("Checks")), (Tab::History, t("History")), (Tab::Backups, t("Backups")), (Tab::Merge, t("Merge a rip"))] {
+        for (tab, label) in [(Tab::FrontPage, t("Front page")), (Tab::ClubGifts, t("Club gifts")), (Tab::Bundles, t("Bundles")), (Tab::Limited, t("Limited")), (Tab::Vouchers, t("Vouchers")), (Tab::Pages, t("Page order")), (Tab::Checks, t("Checks")), (Tab::History, t("History")), (Tab::Backups, t("Backups")), (Tab::Merge, t("Merge a rip"))] {
             if ui.selectable_label(s.tab == tab, RichText::new(label).size(15.0)).clicked() && s.tab != tab {
                 s.tab = tab;
                 if tab == Tab::FrontPage && s.featured.is_none() && s.session.is_some() {
@@ -1217,6 +1291,9 @@ fn body(ui: &mut egui::Ui, palette: &Palette, s: &mut State, images: &mut FrontI
                 }
                 if tab == Tab::Vouchers && s.vouchers.is_none() && s.session.is_some() {
                     actions.push(Action::LoadVouchers);
+                }
+                if tab == Tab::Pages && s.order_cat == Catalogue::Builders && s.bc_pages.is_none() && s.session.is_some() {
+                    actions.push(Action::LoadBcPages);
                 }
                 if tab == Tab::Checks && s.all_offers.is_none() && s.session.is_some() {
                     actions.push(Action::LoadChecks);
@@ -1273,6 +1350,13 @@ fn body(ui: &mut egui::Ui, palette: &Palette, s: &mut State, images: &mut FrontI
         });
         return;
     }
+    if s.tab == Tab::Pages {
+        egui::CentralPanel::default().frame(frame(palette)).show_inside(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("catalog-page-order").auto_shrink([false, false]).show(ui, |ui| page_order(ui, palette, s, actions));
+        });
+        page_order_window(ui.ctx(), palette, s, actions);
+        return;
+    }
     if s.tab == Tab::Limited {
         egui::CentralPanel::default().frame(frame(palette)).show_inside(ui, |ui| {
             egui::ScrollArea::vertical().id_salt("catalog-limited").auto_shrink([false, false]).show(ui, |ui| limited(ui, palette, s, actions));
@@ -1297,6 +1381,258 @@ fn number(ui: &mut egui::Ui, value: &mut i64, range: std::ops::RangeInclusive<i6
     ui.add(egui::DragValue::new(value).range(range).speed(1));
 }
 
+/// What the limited series can be sorted on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LimitedKey {
+    CatalogName,
+    Page,
+    Sold,
+    Size,
+    Left,
+    Id,
+}
+
+impl LimitedKey {
+    const ALL: [LimitedKey; 6] = [LimitedKey::CatalogName, LimitedKey::Page, LimitedKey::Sold, LimitedKey::Size, LimitedKey::Left, LimitedKey::Id];
+
+    fn compare(a: &&LimitedSeries, b: &&LimitedSeries, key: LimitedKey) -> std::cmp::Ordering {
+        match key {
+            LimitedKey::CatalogName => multi_sort::text(&a.catalog_name, &b.catalog_name),
+            LimitedKey::Page => multi_sort::text(&a.page_caption, &b.page_caption).then(a.page_id.cmp(&b.page_id)),
+            LimitedKey::Sold => a.sold.cmp(&b.sold),
+            LimitedKey::Size => a.stack.cmp(&b.stack),
+            LimitedKey::Left => (a.stack - a.sold).cmp(&(b.stack - b.sold)),
+            LimitedKey::Id => a.offer_id.cmp(&b.offer_id),
+        }
+    }
+}
+
+impl multi_sort::Field for LimitedKey {
+    fn label(self) -> &'static str {
+        match self {
+            LimitedKey::CatalogName => t("Catalogue name"),
+            LimitedKey::Page => t("Page"),
+            LimitedKey::Sold => t("Sold"),
+            LimitedKey::Size => t("Series size"),
+            LimitedKey::Left => t("Left to sell"),
+            LimitedKey::Id => t("Offer id"),
+        }
+    }
+
+    fn directions(self) -> [&'static str; 2] {
+        match self {
+            LimitedKey::CatalogName | LimitedKey::Page => multi_sort::alphabetical(),
+            _ => multi_sort::numeric(),
+        }
+    }
+}
+
+/// What the duplicate offers can be sorted on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DuplicateKey {
+    CatalogName,
+    Page,
+    Price,
+    Currency,
+    Hc,
+    Limited,
+    Id,
+}
+
+impl DuplicateKey {
+    const ALL: [DuplicateKey; 7] =
+        [DuplicateKey::CatalogName, DuplicateKey::Page, DuplicateKey::Price, DuplicateKey::Currency, DuplicateKey::Hc, DuplicateKey::Limited, DuplicateKey::Id];
+
+    fn compare(a: &Offer, b: &Offer, key: DuplicateKey, page: &impl Fn(i64) -> String) -> std::cmp::Ordering {
+        match key {
+            DuplicateKey::CatalogName => multi_sort::text(&a.catalog_name, &b.catalog_name),
+            DuplicateKey::Page => multi_sort::text(&page(a.page_id), &page(b.page_id)),
+            DuplicateKey::Price => (a.cost_credits, a.cost_points).cmp(&(b.cost_credits, b.cost_points)),
+            DuplicateKey::Currency => {
+                let currency = |o: &Offer| if o.cost_points > 0 { o.points_type } else { -1 };
+                currency(a).cmp(&currency(b))
+            }
+            DuplicateKey::Hc => b.club_only.cmp(&a.club_only),
+            DuplicateKey::Limited => (a.limited_stack <= 0, a.limited_stack).cmp(&(b.limited_stack <= 0, b.limited_stack)),
+            DuplicateKey::Id => a.id.cmp(&b.id),
+        }
+    }
+}
+
+impl multi_sort::Field for DuplicateKey {
+    fn label(self) -> &'static str {
+        match self {
+            DuplicateKey::CatalogName => t("Catalogue name"),
+            DuplicateKey::Page => t("Page"),
+            DuplicateKey::Price => t("Price"),
+            DuplicateKey::Currency => t("Currency"),
+            DuplicateKey::Hc => "HC",
+            DuplicateKey::Limited => t("Limited (LTD)"),
+            DuplicateKey::Id => t("Offer id"),
+        }
+    }
+
+    fn directions(self) -> [&'static str; 2] {
+        match self {
+            DuplicateKey::CatalogName | DuplicateKey::Page => multi_sort::alphabetical(),
+            DuplicateKey::Price => [t("cheapest first"), t("most expensive first")],
+            DuplicateKey::Currency => [t("credits first, then by currency number"), t("highest currency number first")],
+            DuplicateKey::Hc => [t("HC first"), t("HC last")],
+            DuplicateKey::Limited => [t("LTD first, smallest series first"), t("LTD last")],
+            DuplicateKey::Id => multi_sort::numeric(),
+        }
+    }
+}
+
+/// The duplicate groups with their offers in the order of `sort`, and the groups in the order of their first offer.
+fn sorted_groups(offers: &[Offer], mut groups: Vec<Vec<usize>>, sort: &Sort<DuplicateKey>, page: &impl Fn(i64) -> String) -> Vec<Vec<usize>> {
+    let compare = |a: &usize, b: &usize, key: DuplicateKey| DuplicateKey::compare(&offers[*a], &offers[*b], key, page);
+    for group in &mut groups {
+        sort.apply(group, compare);
+    }
+    groups.sort_by(|a, b| match (a.first(), b.first()) {
+        (Some(a), Some(b)) => sort.compare(a, b, compare),
+        _ => std::cmp::Ordering::Equal,
+    });
+    groups
+}
+
+/// A "Sort ..." button and, when the list is sorted, how; "As loaded" goes back to the order it came in.
+fn sort_bar<K: multi_sort::Field>(ui: &mut egui::Ui, palette: &Palette, sort: &mut Option<Sort<K>>, open: &mut Option<Sort<K>>, first: K, enabled: bool) {
+    ui.horizontal_wrapped(|ui| {
+        if ui.add_enabled(enabled, small(t("Sort ..."))).on_hover_text(t("Sort this list on up to 3 keys (only how it is shown).")).clicked() {
+            *open = Some(sort.unwrap_or(Sort::of(&[(first, false)])));
+        }
+        if let Some(current) = sort {
+            ui.label(RichText::new(tf("Sorted: {sort}", &[("sort", &current.describe())])).size(12.0).color(palette.muted));
+            if ui.add(small(t("As loaded"))).clicked() {
+                *sort = None;
+            }
+        }
+    });
+}
+
+/// The sort window of a list that is only shown sorted: Apply keeps the keys for the list.
+fn sort_list_window<K: multi_sort::Field>(ctx: &egui::Context, palette: &Palette, id: &str, title: &str, keys: &[K], sort: &mut Option<Sort<K>>, open: &mut Option<Sort<K>>) {
+    let Some(mut chosen) = open.take() else { return };
+    match multi_sort::window(ctx, palette, id, title, t("Sort"), keys, &mut chosen, false) {
+        multi_sort::Outcome::Open => *open = Some(chosen),
+        multi_sort::Outcome::Close => {}
+        multi_sort::Outcome::Apply(chosen) => *sort = Some(chosen),
+    }
+}
+
+/// The name of a heading: its caption, or "the top level" for the parent of the tabs (a page that is not there).
+fn heading_name(pages: &[Page], parent: i64) -> String {
+    pages.iter().find(|p| p.id == parent).map(|p| p.caption.clone()).unwrap_or_else(|| t("the top level (the tabs)").to_string())
+}
+
+/// The headings of a catalogue: every page (and the top level, the tabs) with two or more pages under it, in tree
+/// order, with its depth and how many pages are under it.
+fn headings(pages: &[Page]) -> Vec<(i64, usize, usize)> {
+    let under = |parent: i64| pages.iter().filter(|p| p.parent_id == parent && p.id != parent).count();
+    let ids: std::collections::HashSet<i64> = pages.iter().map(|p| p.id).collect();
+    let mut rows = Vec::new();
+    // The tabs hang off a parent that is not a page (-1 in a usual hotel).
+    let mut tops: Vec<i64> = pages.iter().map(|p| p.parent_id).filter(|parent| !ids.contains(parent)).collect();
+    tops.sort_unstable();
+    tops.dedup();
+    for top in tops {
+        if under(top) > 1 {
+            rows.push((top, 0, under(top)));
+        }
+    }
+    for row in catalog_admin::tree(pages) {
+        let page = &pages[row.index];
+        let count = under(page.id);
+        if count > 1 {
+            rows.push((page.id, row.depth + 1, count));
+        }
+    }
+    rows
+}
+
+/// The Page order tab: every heading of the catalogue or the Builders Club, each with a Sort button for the pages
+/// under it.
+fn page_order(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut Vec<Action>) {
+    ui.label(widgets::title_text(t("Page order"), 17.0));
+    widgets::muted(ui, palette, t("Every page with two or more pages under it (and the top level, the tabs). Sort puts the pages directly under it in a new order on up to 3 keys; the pages under those keep theirs."), 12.5);
+    ui.add_space(6.0);
+    let ready = s.session.is_some() && !s.busy;
+    ui.horizontal(|ui| {
+        for (cat, label) in [(Catalogue::Normal, t("Catalogue")), (Catalogue::Builders, t("Builders Club"))] {
+            if ui.selectable_label(s.order_cat == cat, RichText::new(label).size(13.5)).clicked() && s.order_cat != cat {
+                s.order_cat = cat;
+                if cat == Catalogue::Builders && s.bc_pages.is_none() && s.session.is_some() {
+                    actions.push(Action::LoadBcPages);
+                }
+            }
+        }
+        ui.add_space(12.0);
+        if ui.add_enabled(ready, small(t("Reload"))).clicked() {
+            actions.push(if s.order_cat == Catalogue::Builders { Action::LoadBcPages } else { Action::Refresh });
+        }
+        ui.add_sized([260.0, FIELD_HEIGHT], egui::TextEdit::singleline(&mut s.order_search).hint_text(t("Search by name or page id")));
+    });
+    ui.add_space(6.0);
+    let pages = if s.order_cat == Catalogue::Builders {
+        match s.bc_pages.as_ref() {
+            Some(pages) => pages,
+            None => {
+                widgets::muted(ui, palette, t("Loading ..."), 12.5);
+                return;
+            }
+        }
+    } else {
+        &s.pages
+    };
+    let rows = headings(pages);
+    let query = s.order_search.trim().to_lowercase();
+    let mut shown = 0;
+    for (id, depth, count) in rows {
+        let name = heading_name(pages, id);
+        if !query.is_empty() && !name.to_lowercase().contains(&query) && id.to_string() != query {
+            continue;
+        }
+        shown += 1;
+        ui.horizontal(|ui| {
+            ui.add_space(depth as f32 * 18.0);
+            if ui.add_enabled(ready, small(t("Sort ..."))).clicked() {
+                let sort = s.last_order.unwrap_or(PageSort::of(&[(PageKey::Caption, false)]));
+                s.order_form = Some((s.order_cat, id, sort));
+            }
+            ui.label(RichText::new(&name).size(13.0));
+            let facts = if pages.iter().any(|p| p.id == id) {
+                tf("#{id} · {count} pages under it", &[("id", &id.to_string()), ("count", &count.to_string())])
+            } else {
+                tf("{count} tabs", &[("count", &count.to_string())])
+            };
+            widgets::muted(ui, palette, &facts, 11.5);
+        });
+    }
+    if shown == 0 {
+        widgets::muted(ui, palette, t("No page has two or more pages under it."), 12.5);
+    }
+}
+
+/// The sort window of the Page order tab.
+fn page_order_window(ctx: &egui::Context, palette: &Palette, s: &mut State, actions: &mut Vec<Action>) {
+    let Some((cat, parent, sort)) = s.order_form.as_mut() else { return };
+    let (cat, parent) = (*cat, *parent);
+    let pages = if cat == Catalogue::Builders { s.bc_pages.as_deref().unwrap_or_default() } else { &s.pages };
+    let count = pages.iter().filter(|p| p.parent_id == parent && p.id != parent).count();
+    let title = tf("Sort the {count} pages under {page}", &[("count", &count.to_string()), ("page", &heading_name(pages, parent))]);
+    match multi_sort::window(ctx, palette, "manager-pages", &title, t("Sort the pages"), &PageKey::of(cat), sort, s.busy) {
+        multi_sort::Outcome::Open => {}
+        multi_sort::Outcome::Close => s.order_form = None,
+        multi_sort::Outcome::Apply(sort) => {
+            s.order_form = None;
+            s.last_order = Some(sort);
+            actions.push(Action::SortPages { cat, parent, sort });
+        }
+    }
+}
+
 fn limited(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut Vec<Action>) {
     ui.label(widgets::title_text(t("Limited series"), 17.0));
     widgets::muted(ui, palette, t("Every limited offer with how many are sold. A series only grows; one with no sales can end, one with sales can be removed with them (furni already bought keeps its number)."), 12.5);
@@ -1314,10 +1650,16 @@ fn limited(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut Ve
         return;
     };
     let query = s.limited_search.trim().to_lowercase();
-    let shown: Vec<&LimitedSeries> = list
+    let mut shown: Vec<&LimitedSeries> = list
         .iter()
         .filter(|l| query.is_empty() || l.catalog_name.to_lowercase().contains(&query) || l.page_caption.to_lowercase().contains(&query) || l.offer_id.to_string() == query)
         .collect();
+    sort_bar(ui, palette, &mut s.limited_sort, &mut s.limited_sort_open, LimitedKey::CatalogName, list.len() > 1);
+    let title = tf("Sort {count} limited series", &[("count", &list.len().to_string())]);
+    sort_list_window(ui.ctx(), palette, "catalog-limited", &title, &LimitedKey::ALL, &mut s.limited_sort, &mut s.limited_sort_open);
+    if let Some(sort) = &s.limited_sort {
+        sort.apply(&mut shown, LimitedKey::compare);
+    }
     if shown.is_empty() {
         widgets::muted(ui, palette, t("No limited series."), 12.5);
         return;
@@ -1535,7 +1877,13 @@ fn checks(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut Vec
     let page_name = |id: i64| s.pages.iter().find(|p| p.id == id).map(|p| format!("{} #{}", p.caption, p.id)).unwrap_or_else(|| format!("#{id}"));
 
     ui.add_space(6.0);
-    health(ui, palette, s.health.as_deref().unwrap_or(&[]), s.health.is_some(), s.assets_read);
+    let count = s.health.as_ref().map_or(0, |p| p.len());
+    if count > 0 {
+        sort_bar(ui, palette, &mut s.health_sort, &mut s.health_sort_open, ProblemKey::Id, count > 1);
+        let title = tf("Sort {count} problems", &[("count", &count.to_string())]);
+        sort_list_window(ui.ctx(), palette, "catalog-health", &title, &ProblemKey::ALL, &mut s.health_sort, &mut s.health_sort_open);
+    }
+    health(ui, palette, s.health.as_deref().unwrap_or(&[]), s.health.is_some(), s.assets_read, s.health_sort.as_ref());
     ui.add_space(12.0);
     let page_groups = catalog_admin::duplicate_page_groups(&s.pages);
     ui.label(RichText::new(tf("Pages with the same internal name ({count})", &[("count", &page_groups.len().to_string())])).size(14.0).strong());
@@ -1562,8 +1910,14 @@ fn checks(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut Vec
     }
 
     ui.add_space(12.0);
-    let groups = catalog_admin::duplicate_offer_groups(&offers);
+    let mut groups = catalog_admin::duplicate_offer_groups(&offers);
     ui.label(RichText::new(tf("Offers that sell the same furni ({count})", &[("count", &groups.len().to_string())])).size(14.0).strong());
+    sort_bar(ui, palette, &mut s.duplicates_sort, &mut s.duplicates_sort_open, DuplicateKey::CatalogName, !groups.is_empty());
+    let title = tf("Sort {count} groups of offers", &[("count", &groups.len().to_string())]);
+    sort_list_window(ui.ctx(), palette, "catalog-duplicates", &title, &DuplicateKey::ALL, &mut s.duplicates_sort, &mut s.duplicates_sort_open);
+    if let Some(sort) = &s.duplicates_sort {
+        groups = sorted_groups(&offers, groups, sort, &page_name);
+    }
     widgets::muted(ui, palette, t("Tick the copies to delete; offers with sold limited numbers are kept. Same furni with other extra data (a poster, a trophy text) is not counted."), 12.0);
     let ticked_count = offers.iter().filter(|o| s.duplicates_ticked.contains(&o.id)).count();
     ui.horizontal(|ui| {
@@ -1829,7 +2183,49 @@ fn problem_text(problem: &catalog_health::Problem) -> String {
 }
 
 /// The health check: the problems the emulator's own catalogue check finds, in both catalogues.
-fn health(ui: &mut egui::Ui, palette: &Palette, problems: &[catalog_health::Problem], ran: bool, assets_read: bool) {
+/// What the health check's problems can be sorted on, inside each kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProblemKey {
+    Catalogue,
+    Id,
+    Name,
+    Value,
+}
+
+impl ProblemKey {
+    const ALL: [ProblemKey; 4] = [ProblemKey::Catalogue, ProblemKey::Id, ProblemKey::Name, ProblemKey::Value];
+
+    fn compare(a: &&catalog_health::Problem, b: &&catalog_health::Problem, key: ProblemKey) -> std::cmp::Ordering {
+        match key {
+            ProblemKey::Catalogue => (a.cat == Catalogue::Builders).cmp(&(b.cat == Catalogue::Builders)),
+            ProblemKey::Id => a.id.cmp(&b.id),
+            ProblemKey::Name => multi_sort::text(&a.name, &b.name),
+            ProblemKey::Value => multi_sort::text(&a.value, &b.value),
+        }
+    }
+}
+
+impl multi_sort::Field for ProblemKey {
+    fn label(self) -> &'static str {
+        match self {
+            ProblemKey::Catalogue => t("Catalogue or Builders Club"),
+            ProblemKey::Id => t("Page or offer id"),
+            ProblemKey::Name => t("Name"),
+            ProblemKey::Value => t("What is wrong (the value)"),
+        }
+    }
+
+    fn directions(self) -> [&'static str; 2] {
+        match self {
+            ProblemKey::Catalogue => [t("catalogue first"), t("Builders Club first")],
+            ProblemKey::Id => multi_sort::numeric(),
+            ProblemKey::Name | ProblemKey::Value => multi_sort::alphabetical(),
+        }
+    }
+}
+
+/// `sort`: the order of the problems inside each kind (None: as found).
+fn health(ui: &mut egui::Ui, palette: &Palette, problems: &[catalog_health::Problem], ran: bool, assets_read: bool, sort: Option<&Sort<ProblemKey>>) {
     ui.label(RichText::new(tf("Health check ({count})", &[("count", &problems.len().to_string())])).size(14.0).strong());
     widgets::muted(
         ui,
@@ -1852,7 +2248,10 @@ fn health(ui: &mut egui::Ui, palette: &Palette, problems: &[catalog_health::Prob
     kinds.sort();
     kinds.dedup();
     for kind in kinds {
-        let these: Vec<&catalog_health::Problem> = problems.iter().filter(|p| p.kind == kind).collect();
+        let mut these: Vec<&catalog_health::Problem> = problems.iter().filter(|p| p.kind == kind).collect();
+        if let Some(sort) = sort {
+            sort.apply(&mut these, ProblemKey::compare);
+        }
         egui::CollapsingHeader::new(RichText::new(format!("{} ({})", kind_title(kind), these.len())).size(13.0).strong())
             .id_salt(("catalog-health", kind.code()))
             .default_open(these.len() <= 8)
@@ -2026,6 +2425,45 @@ fn transfer(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_groups_sort_inside_and_by_their_first_offer() {
+        let offer = |id: i64, name: &str, credits: i64, club: bool| Offer { id, catalog_name: name.into(), cost_credits: credits, club_only: club, ..Offer::default() };
+        let offers = [offer(1, "chair", 5, false), offer(2, "Chair", 3, true), offer(3, "bed", 9, false), offer(4, "bed", 9, true)];
+        let groups = vec![vec![0, 1], vec![2, 3]];
+        let page = |id: i64| format!("#{id}");
+        // HC first, then cheapest: in each group, then the groups by their first offer.
+        let sort = Sort::of(&[(DuplicateKey::Hc, false), (DuplicateKey::Price, false)]);
+        assert_eq!(sorted_groups(&offers, groups.clone(), &sort, &page), [vec![1, 0], vec![3, 2]]);
+        let sort = Sort::of(&[(DuplicateKey::CatalogName, false), (DuplicateKey::Id, true)]);
+        assert_eq!(sorted_groups(&offers, groups, &sort, &page), [vec![3, 2], vec![1, 0]]);
+    }
+
+    #[test]
+    fn health_problems_sort_inside_their_kind() {
+        let problem = |cat: Catalogue, id: i64, value: &str| catalog_health::Problem { kind: Kind::OfferIconMissing, cat, id, name: String::new(), value: value.into() };
+        let list = [problem(Catalogue::Builders, 1, "b"), problem(Catalogue::Normal, 9, "b"), problem(Catalogue::Normal, 4, "a")];
+        let mut shown: Vec<&catalog_health::Problem> = list.iter().collect();
+        Sort::of(&[(ProblemKey::Catalogue, false), (ProblemKey::Value, true), (ProblemKey::Id, false)]).apply(&mut shown, ProblemKey::compare);
+        assert_eq!(shown.iter().map(|p| p.id).collect::<Vec<_>>(), [9, 4, 1]);
+    }
+
+    #[test]
+    fn headings_are_the_pages_with_two_or_more_under_them() {
+        let page = |id: i64, parent: i64, order: i64| Page { id, parent_id: parent, caption: format!("p{id}"), order_num: order, ..Page::default() };
+        let pages = [page(1, -1, 1), page(2, -1, 2), page(3, 1, 1), page(4, 1, 2), page(5, 2, 1), page(6, 4, 1), page(7, 4, 2)];
+        assert_eq!(headings(&pages), [(-1, 0, 2), (1, 1, 2), (4, 2, 2)]);
+        assert_eq!(heading_name(&pages, 4), "p4");
+    }
+
+    #[test]
+    fn limited_series_sort_on_what_is_left() {
+        let series = |offer_id: i64, stack: i64, sold: i64| LimitedSeries { offer_id, stack, sold, ..LimitedSeries::default() };
+        let list = [series(1, 100, 90), series(2, 10, 5), series(3, 50, 40)];
+        let mut shown: Vec<&LimitedSeries> = list.iter().collect();
+        Sort::of(&[(LimitedKey::Left, false), (LimitedKey::Id, true)]).apply(&mut shown, LimitedKey::compare);
+        assert_eq!(shown.iter().map(|s| s.offer_id).collect::<Vec<_>>(), [2, 3, 1]);
+    }
 
     #[test]
     fn every_manager_problem_reads_as_words() {

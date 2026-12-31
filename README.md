@@ -1,7 +1,12 @@
 # All-in-1 Manager
 
 A desktop installer, written in Rust, that sets up a **full hotel server** on an **Ubuntu Server or Debian**
-machine over SSH:
+machine over SSH. Its home is <https://github.com/Octane-Emulator/All-in-1-Manager>: the
+[releases](https://github.com/Octane-Emulator/All-in-1-Manager/releases) to download, and the
+[issues](https://github.com/Octane-Emulator/All-in-1-Manager/issues) to report a problem.
+The window's footer shows the same on every page: **All-in-1 Manager <version>**, **GitHub**, **Releases** and
+**Report a problem**. They stay visible and clickable while a pop-up covers the window (the login, a question, the
+update, the migration, an editor); the About page has them too.
 
 | Component | Repository |
 |-----------|------------|
@@ -1682,6 +1687,21 @@ page has the rest:
   A tile whose end date passed is marked *Ended*: the emulator no longer sends it (an emulator before that fix kept
   showing it for good), so clear the date to show it again, or remove it. **Save front page** replaces the whole set at once. The table is MyISAM, so a save that fails
   halfway is not rolled back: save again.
+- **Page order** lists every heading of the catalogue or the Builders Club warehouse: each page with two or more pages
+  under it, and the top level (the tabs). **Sort ...** on a heading puts the pages directly under it in a new order on
+  up to 3 keys (page name, internal name, page id, layout, icon number, minimum rank, shown or hidden, on or off, the
+  order now), in one transaction; **History** undoes it and **Publish** shows it in the hotel.
+- **Everything a search finds at once**: in **Club gifts**, **Add all found (N)** above the search results adds every
+  furni found that is not a gift yet (and **Tick all found (N)** in **Choose HC furni ...**); in a bundle's **Add furni
+  ...** and **Add an offer ...**, **Add all found (N)** puts every result in it (one already in it counts once more).
+- **Sorting on up to 3 keys** (the same window as the Catalogue explorer's: *Sort by*, *Then by*, *Then by*, each
+  with its direction): **Sort ...** in **Club gifts** (name from furnidata, furni class name, catalogue name, HC days
+  needed, VIP mark; numbers the gifts in the new order, **Save the changes** keeps it), in a bundle's **What is in it**
+  (name, class name, furni or offer, how many, id; **Save** keeps it), in **Limited** (catalogue name, page, sold,
+  series size, left to sell, offer id) and above **Offers that sell the same furni** in **Checks** (catalogue name,
+  page, price, currency, HC, LTD, offer id: the offers in each group, then the groups by their first offer) and above
+  the **health check** in **Checks** (catalogue or Builders Club, page or offer id, name, the wrong value: inside each
+  kind of problem). The last three only change how the list is shown (**As loaded** goes back); nothing is written.
 - **Club gifts** (the second tab): the free gifts Habbo Club members choose in the catalogue. A member gets one gift
   for every started 31 days of HC (all their HC time, earlier memberships too) minus the gifts already taken
   (`users_settings.hc_gifts_claimed`). The gifts are the offers of the page with the layout `club_gift`: the emulator
@@ -1694,7 +1714,7 @@ page has the rest:
   **Add a gift**: find a furni by name, class name or `items_base` id and press **Add**; it becomes a free offer named
   `club_gift_<class name>` (unique on the page, as the game sends that name back), straight away, with the VIP mark.
   **Choose HC furni ...** opens a window with every furni whose class name starts with `hc` (`hc_chr`, `hc2_...`, ...), as pictures with their
-  names and a filter: click to tick (or **Tick all shown**) and **Add N gifts** adds them all at once, in that order.
+  names and a filter: click to tick (or **Tick all found (N)**) and **Add N gifts** adds them all at once, in that order.
   Furni that already is a gift is greyed out.
   Every change is in the History tab. Publish afterwards; to try it, give a player Habbo Club on the Players page.
 - **Bundles** (the third tab): bundles (several furni for one price; room bundles too) on pages with the
@@ -1811,6 +1831,15 @@ as a copy straight away; a copy may also go on the page it is on. **Copy** (or C
 pointer) puts a copy of them there, LTD offers at 0 sold, with Undo. **Sort** sorts the selection by name (A to Z or Z to A, by the name shown: the furni's or
 the chat bubble's) or by price (cheapest or most expensive first: credits, then points), in the places it has on the
 page (the other offers stay); on one offer it sorts the whole page. Undo puts the old order back.
+**Sort → Sort N offers on up to 3 keys ...** (also **Sort the furni on up to 3 keys ...** in a page's menu) combines
+keys: *Sort by*, *Then by*, *Then by*, each with its direction. The keys: **Name (furnidata)** (the name the hotel shows,
+A to Z or Z to A), **Furni class name** (items_base.item_name), **Catalogue name** (catalog_items.catalog_name),
+**Furni type** (items_base.type by its letter: i wall, s floor, ...), **Price** (credits, then points), **Currency** (credits
+only first, then by points_type: duckets 0, diamonds 5, ...), **HC** (club_only first or last) and **Limited (LTD)**
+(limited series first, the smallest series first, or last). For example furni class name, then HC first, then LTD
+first. Offers equal on all keys stay in id order; the window remembers the last keys. The Builders Club explorer
+combines its own four keys the same way, up to three at once: the furnidata name, the class name, the catalogue name and
+the furni type (it sells free and never HC or limited).
 The icons come from the downloaded assets (**Habbo assets** and the Nitro retro profiles); an icon those do not have
 (furni imported on the server only, Wired boxes newer than your download) is fetched from the server's gamedata
 `icons/` folder, only for the furni on screen. A page icon (`icon_<n>.png`) this computer lacks comes from the server's
@@ -1854,6 +1883,20 @@ A page never goes under itself or one of its own pages, and nothing goes into a 
 The **Without offer** tab (after the root pages) lists the furni no offer sells yet (search on the name, class name or
 id): drag them onto a page in the other window, or a page in its tree, and each gets an offer there (named after its
 class name, at the price set under the list: credits, points and the points type, 3 credits to start with).
+**Sorting the pages under a page**: right-click a tab, a page in the tree or the page bar and **Sort the N pages under
+it on up to 3 keys ...** puts the pages under that heading in a new order (their `order_num` 1, 2, 3 ...): page name,
+internal name, page id, layout, icon number, minimum rank, shown or hidden, on or off, or the order now, each A to Z or
+Z to A (low to high or high to low). Undo puts the old order back; Publish shows it in the hotel. Only the pages
+directly under it move, not the pages under those. Right-click a tab and **Sort the N tabs on up to 3 keys ...** sorts the tabs
+themselves the same way (in the Builders Club explorer too).
+
+**Select all found (N)** under the search (or Ctrl+A over the list) selects every furni the search finds, also the
+ones past the first that are shown; drag one of them and all selected furni go along. **Clear** empties the selection;
+Ctrl- or Shift-click still adds or takes away one.
+A page has the same above its furni: **Find on this page** (the name shown, the class name, the catalogue name or the
+offer id) dims what it does not find, and **Select all found (N)** (**Select all (N)** without a search, or Ctrl+A
+over the page) selects the offers it finds; drag one of them to move them all (Ctrl to copy), or right-click for the
+selection's menu (sort, change price, delete ...). **Clear** empties the selection.
 
 **Right-click** a furni (in a page or on the Without offer tab) and **Edit furni** opens its `items_base` row: every
 column of the table as this emulator has it, read from the database (so other columns work too). The `enum('0','1')`
@@ -1922,7 +1965,8 @@ catalogue again, as on the Catalogue page.
 **HOTEL → Builders Club explorer** is the same explorer for the Builders Club warehouse: the pages and offers the
 emulator loads from `catalog_pages_bc` and `catalog_items_bc`, apart from the normal catalogue. Everything works as
 above (two windows, drag and drop of furni and pages, Ctrl to copy, Undo, **Without offer**, Build page, New / Delete
-page, Delete offer, Sort by name, and the right-click editors, which edit the `_bc` rows). Builders Club offers have
+page, Delete offer, Sort by name, the sort on up to 3 keys, **Find on this page** and **Select all found (N)** on a page
+and on **Without offer** with Ctrl+A, and the right-click editors, which edit the `_bc` rows). Builders Club offers have
 no price: members place them for free, so the info box says *Builders Club* and there is no price to set for new
 offers. `builders_club_frontpage` is locked like a front page. **Publish** makes the emulator load both catalogues
 again.
@@ -2543,8 +2587,10 @@ recorded.
 
 ## Updating the installer itself
 
-**Moved to Octane-Emulator.** The repository is now `Octane-Emulator/All-in-1-Manager` (it was
-`duckietm/All-in-1-Manager`); GitHub sends the old address on to the new one, so older versions still find updates.
+**Moved to Octane-Emulator.** The program now lives in <https://github.com/Octane-Emulator/All-in-1-Manager>, and
+version 2.0.41 and later look for updates there. Versions up to 2.0.40 still ask `duckietm/All-in-1-Manager`, so that
+repository carries a copy of the 2.0.41 release: an older version updates to it once and from then on follows the new
+repository.
 
 **Renamed from All-in-1 Installer.** The repository was `duckietm/All-in-1-installer` and the program
 `all-in-1-installer`. Releases carry only the new names (`all-in-1-manager-windows-x64.exe` / `-linux-x64`), so a

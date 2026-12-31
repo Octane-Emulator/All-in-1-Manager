@@ -15,6 +15,7 @@ use aio_remote::Server;
 use eframe::egui::{self, Color32, CornerRadius, RichText, Sense, Stroke};
 use parking_lot::Mutex;
 
+use super::multi_sort;
 use super::sql_editor::login::{self, Outcome, Prompt};
 use crate::gui::dialogs::Choice;
 use crate::gui::image_loader::{ImageLoader, Source, State as LoadState};
@@ -129,6 +130,8 @@ struct Pane {
     /// The Without offer tab: the furni selected (items_base ids) and the search.
     furni_selected: Vec<i64>,
     furni_search: String,
+    /// The search of the open page's offers: the ones it finds can be selected at once, the others are dimmed.
+    offer_search: String,
 }
 
 /// The page text translator: the language, which text columns, and whether it is busy.
@@ -167,6 +170,13 @@ struct State {
     move_offers: Option<MoveOffers>,
     /// The selection whose prices, amount and HC change together, while that window is open.
     offer_change: Option<OfferChangeForm>,
+    /// The offers the sort window sorts, while it is open.
+    sort_form: Option<SortForm>,
+    /// The keys the sort window chose last, for the next time it opens.
+    last_sort: Option<OfferSort>,
+    /// The page whose pages (under it) are being sorted, and the keys; and the keys chosen last.
+    page_sort_form: Option<(i64, PageSort)>,
+    last_page_sort: Option<PageSort>,
     /// The page a new chat style offer goes on, and its price (credits, points, points type), while one is chosen.
     chat_style_picker: Option<(i64, (i64, i64, i64))>,
     /// The habbicon picker of a page, while it is open.
@@ -684,6 +694,11 @@ enum Action {
     OpenHabbiconPicker(i64),
     NewHabbiconOffer { page: i64, habbicon: i64, name: String },
     OpenOfferChange { ids: Vec<i64>, page: i64 },
+    /// The window that sorts on up to three keys: these offers (all of the page, or a selection).
+    OpenSort { ids: Vec<i64>, page: i64 },
+    /// Sort the pages under a page (or a tab) on up to three keys.
+    OpenPageSort(i64),
+    SortPages { parent: i64, sort: PageSort },
     OpenMoveOffers { ids: Vec<i64>, page: i64, copy: bool },
     SortOffers { ids: Vec<i64>, page: i64, sort: OfferSort },
     ChangeOffers,
@@ -1319,6 +1334,32 @@ impl Ctl {
         self.load_pages().await;
     }
 
+    async fn sort_pages(self, parent: i64, sort: PageSort) {
+        let Some((generation, session, database)) = self.session() else { return };
+        let (order, caption) = {
+            let s = self.lock();
+            (sorted_pages(&s.pages, parent, &sort), s.page(parent).map(|p| p.caption.clone()).unwrap_or_else(|| t("the top level (the tabs)").to_string()))
+        };
+        if order.len() < 2 {
+            return;
+        }
+        self.with(generation, |s| s.busy = true);
+        let result = catalog_admin::order_pages(&session, &database, self.cat(), parent, &order).await;
+        self.with(generation, |s| {
+            s.busy = false;
+            match result {
+                Ok(undo) => {
+                    let text = tf("The {count} pages under {page} are sorted: {sort}. Publish to show it in the hotel.", &[("count", &order.len().to_string()), ("page", &caption), ("sort", &sort.describe())]);
+                    s.status = Status { text, error: false };
+                    s.undo = Some(Undo::Page(undo));
+                    s.unpublished = true;
+                }
+                Err(error) => s.status = Status { text: error.to_string(), error: true },
+            }
+        });
+        self.load_pages().await;
+    }
+
     async fn load_unoffered(&self) {
         let Some((generation, session, database)) = self.session() else { return };
         let furni = catalog_admin::load_sellable_furni(&session, &database).await;
@@ -1792,11 +1833,8 @@ impl Ctl {
             let ctl = self.clone();
             self.place(order, page, None, false).await;
             let generation = ctl.lock().generation;
-            let text = match sort {
-                OfferSort::NameUp | OfferSort::NameDown => t("The offers are in the order of their names. Publish to show it in the hotel."),
-                OfferSort::Cheapest | OfferSort::Dearest => t("The offers are in the order of their price. Publish to show it in the hotel."),
-            };
-            ctl.with(generation, |s| s.status = Status { text: text.into(), error: false });
+            let text = tf("The offers are sorted: {sort}. Publish to show it in the hotel.", &[("sort", &sort.describe())]);
+            ctl.with(generation, |s| s.status = Status { text, error: false });
         }
     }
 
@@ -1975,6 +2013,8 @@ impl View for CatalogExplorerView {
             chat_style_window(&ctx, palette, s, &mut self.images, &mut actions);
             habbicon_window(&ctx, palette, s, &mut self.images, &mut actions);
             offer_change_window(&ctx, palette, s, &mut self.images, &mut actions);
+            sort_window(&ctx, palette, s, &mut actions);
+            page_sort_window(&ctx, palette, s, &mut actions);
             move_offers_window(&ctx, palette, s, &mut self.images, &mut actions);
             // Ctrl+C copies the offers selected in a window, Ctrl+V pastes a copy of them at the end of the page of the
             // window under the pointer. The system clipboard carries a line naming them, which is how the paste key
@@ -2115,7 +2155,8 @@ impl View for CatalogExplorerView {
                             Some(sprite) => sprite.name.clone(),
                             None => offer_name(o, first_furni(o).and_then(|id| s.furni.get(&id)), &s.chat_styles),
                         };
-                        s.offers.get(&page).map(|offers| sorted_offers(offers, &ids, sort, named)).unwrap_or_default()
+                        let class = |o: &Offer| first_furni(o).and_then(|id| s.furni.get(&id)).map(|f| (f.item_name.clone(), f.kind.clone())).unwrap_or_default();
+                        s.offers.get(&page).map(|offers| sorted_offers(offers, &ids, sort, named, class)).unwrap_or_default()
                     };
                     if self.state.lock().sample {
                         sample_place(&mut self.state.lock(), &order, page, None, false);
@@ -2126,6 +2167,17 @@ impl View for CatalogExplorerView {
                 Action::OpenBuilder(parent) => {
                     let mut s = self.state.lock();
                     s.builder = Some(Builder { parent, caption: String::new(), prefix: String::new(), only_new: true, price: s.new_price, found: None });
+                }
+                Action::OpenPageSort(parent) => {
+                    let mut s = self.state.lock();
+                    let sort = s.last_page_sort.unwrap_or(PageSort::of(&[(PageKey::Caption, false)]));
+                    s.page_sort_form = Some((parent, sort));
+                }
+                Action::SortPages { parent, sort } => ctl.spawn(move |c| c.sort_pages(parent, sort)),
+                Action::OpenSort { ids, page } => {
+                    let mut s = self.state.lock();
+                    let sort = s.last_sort.unwrap_or(OfferSort::NAME_UP);
+                    s.sort_form = Some(SortForm { ids, page, sort });
                 }
                 Action::OpenOfferChange { ids, page } => {
                     let mut s = self.state.lock();
@@ -2318,6 +2370,7 @@ fn tabs(ui: &mut egui::Ui, ctx: &egui::Context, s: &mut State, images: &mut Imag
         pane.page = (id != UNOFFERED).then_some(id);
         pane.selected.clear();
         pane.search.clear();
+        pane.offer_search.clear();
         if id == UNOFFERED && s.unoffered.is_none() && !s.unoffered_loading && !s.sample {
             s.unoffered_loading = true;
             actions.push(Action::LoadUnoffered);
@@ -2381,6 +2434,22 @@ fn navigation(ui: &mut egui::Ui, ctx: &egui::Context, s: &mut State, images: &mu
         light_fields(ui);
         if s.panes[index].root == Some(UNOFFERED) {
             ui.add(egui::TextEdit::singleline(&mut s.panes[index].furni_search).hint_text(RichText::new(t("Search furni")).italics()).desired_width(NAV_WIDTH - 12.0));
+            // Select every furni the search finds at once, to drag them together.
+            let found: Vec<i64> = s.unoffered.as_ref().map(|list| matching_furni(list, &s.panes[index].furni_search).map(|f| f.id).collect()).unwrap_or_default();
+            let pane = &mut s.panes[index];
+            ui.horizontal_wrapped(|ui| {
+                let label = if pane.furni_search.trim().is_empty() {
+                    tf("Select all ({count})", &[("count", &found.len().to_string())])
+                } else {
+                    tf("Select all found ({count})", &[("count", &found.len().to_string())])
+                };
+                if ui.add_enabled(!found.is_empty(), egui::Button::new(RichText::new(label).size(11.5))).on_hover_text(t("Selects every furni the search finds (Ctrl+A); then drag one of them to take them all.")).clicked() {
+                    pane.furni_selected = found.clone();
+                }
+                if !pane.furni_selected.is_empty() && ui.add(egui::Button::new(RichText::new(tf("Clear ({count})", &[("count", &pane.furni_selected.len().to_string())])).size(11.5))).clicked() {
+                    pane.furni_selected.clear();
+                }
+            });
             ui.add_space(6.0);
             if s.cat == Catalogue::Builders {
                 ui.add(egui::Label::new(RichText::new(t("Furni the Builders Club warehouse has no offer for yet. Drag them onto a page in the other window (or a page in its tree): each gets an offer there, free for members to place.")).size(11.5).color(game::MUTED)).wrap());
@@ -2573,11 +2642,48 @@ fn content(ui: &mut egui::Ui, ctx: &egui::Context, s: &mut State, images: &mut I
             ui.label(RichText::new(t("Loading ...")).color(game::MUTED));
             return;
         };
+        // Find offers on the page, and select every one it finds (or all of them) at once, to drag them together.
+        let found: Vec<i64> = {
+            let search = s.panes[index].offer_search.clone();
+            offers.iter().filter(|o| offer_matches(s, o, &search)).map(|o| o.id).collect()
+        };
+        let searching = !s.panes[index].offer_search.trim().is_empty();
+        ui.horizontal(|ui| {
+            light_fields(ui);
+            let pane = &mut s.panes[index];
+            ui.add(egui::TextEdit::singleline(&mut pane.offer_search).hint_text(RichText::new(t("Find on this page")).italics()).desired_width(200.0));
+            let label = if searching {
+                tf("Select all found ({count})", &[("count", &found.len().to_string())])
+            } else {
+                tf("Select all ({count})", &[("count", &found.len().to_string())])
+            };
+            if ui
+                .add_enabled(!found.is_empty(), egui::Button::new(RichText::new(label).size(11.5)))
+                .on_hover_text(t("Selects every offer the search finds (Ctrl+A over the page); then drag one of them to take them all."))
+                .clicked()
+            {
+                pane.selected = found.clone();
+                pane.anchor = found.first().copied();
+            }
+            if !pane.selected.is_empty() {
+                ui.label(RichText::new(tf("{count} selected.", &[("count", &pane.selected.len().to_string())])).size(11.5).color(game::MUTED));
+                if ui.add(egui::Button::new(RichText::new(tf("Clear ({count})", &[("count", &pane.selected.len().to_string())])).size(11.5))).clicked() {
+                    pane.selected.clear();
+                    pane.anchor = None;
+                }
+            }
+        });
+        ui.add_space(6.0);
         let info_height = 96.0;
         let grid_height = (ui.available_height() - info_height - 8.0).max(120.0);
         let width = ui.available_width();
         // Clicks: a right-click on the page's empty room opens its menu (the furni, drawn later, take their own).
         let (area, area_response) = ui.allocate_exact_size(egui::vec2(width, grid_height), Sense::click());
+        // Ctrl+A over the page selects what the search finds (every offer without a search).
+        if ui.rect_contains_pointer(area) && !ctx.wants_keyboard_input() && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::A)) {
+            s.panes[index].selected = found.clone();
+            s.panes[index].anchor = found.first().copied();
+        }
         let mut grid = ui.new_child(egui::UiBuilder::new().max_rect(area));
         let mut hovered_before: Option<(i64, egui::Rect)> = None;
         egui::ScrollArea::vertical().id_salt(("catalog-grid", index, page_id)).auto_shrink([false, false]).show(&mut grid, |ui| {
@@ -2618,6 +2724,10 @@ fn content(ui: &mut egui::Ui, ctx: &egui::Context, s: &mut State, images: &mut I
                         }
                         if price_height > 0.0 {
                             draw_prices(painter, images, offer, egui::Rect::from_min_max(egui::pos2(cell.left(), rect.bottom() + 2.0), cell.max));
+                        }
+                        // While searching, what the search does not find is dimmed.
+                        if searching && !found.contains(&offer.id) {
+                            painter.rect_filled(cell, CornerRadius::same(6), Color32::from_black_alpha(140));
                         }
                         if catalog_admin::item_ids(&offer.item_ids).is_some_and(|ids| ids.len() > 1) {
                             painter.text(rect.left_top() + egui::vec2(4.0, 3.0), egui::Align2::LEFT_TOP, "+", egui::FontId::proportional(11.0), game::accent());
@@ -2669,19 +2779,19 @@ fn content(ui: &mut egui::Ui, ctx: &egui::Context, s: &mut State, images: &mut I
                             let count = ids.len().to_string();
                             let mut sorts = Vec::new();
                             if ids.len() > 1 {
-                                sorts.push((tf("Sort {count} offers by name, A to Z", &[("count", &count)]), OfferSort::NameUp));
-                                sorts.push((tf("Sort {count} offers by name, Z to A", &[("count", &count)]), OfferSort::NameDown));
+                                sorts.push((tf("Sort {count} offers by name, A to Z", &[("count", &count)]), OfferSort::NAME_UP));
+                                sorts.push((tf("Sort {count} offers by name, Z to A", &[("count", &count)]), OfferSort::NAME_DOWN));
                             } else {
-                                sorts.push((t("Sort the page by name, A to Z").to_string(), OfferSort::NameUp));
-                                sorts.push((t("Sort the page by name, Z to A").to_string(), OfferSort::NameDown));
+                                sorts.push((t("Sort the page by name, A to Z").to_string(), OfferSort::NAME_UP));
+                                sorts.push((t("Sort the page by name, Z to A").to_string(), OfferSort::NAME_DOWN));
                             }
                             if s.cat == Catalogue::Normal {
                                 if ids.len() > 1 {
-                                    sorts.push((tf("Sort {count} offers by price, cheapest first", &[("count", &count)]), OfferSort::Cheapest));
-                                    sorts.push((tf("Sort {count} offers by price, most expensive first", &[("count", &count)]), OfferSort::Dearest));
+                                    sorts.push((tf("Sort {count} offers by price, cheapest first", &[("count", &count)]), OfferSort::CHEAPEST));
+                                    sorts.push((tf("Sort {count} offers by price, most expensive first", &[("count", &count)]), OfferSort::DEAREST));
                                 } else {
-                                    sorts.push((t("Sort the page by price, cheapest first").to_string(), OfferSort::Cheapest));
-                                    sorts.push((t("Sort the page by price, most expensive first").to_string(), OfferSort::Dearest));
+                                    sorts.push((t("Sort the page by price, cheapest first").to_string(), OfferSort::CHEAPEST));
+                                    sorts.push((t("Sort the page by price, most expensive first").to_string(), OfferSort::DEAREST));
                                 }
                             }
                             ui.menu_button(t("Sort"), |ui| {
@@ -2690,6 +2800,12 @@ fn content(ui: &mut egui::Ui, ctx: &egui::Context, s: &mut State, images: &mut I
                                         actions.push(Action::SortOffers { ids: sorted.clone(), page: page_id, sort });
                                         ui.close_menu();
                                     }
+                                }
+                                ui.separator();
+                                let label = if ids.len() > 1 { tf("Sort {count} offers on up to 3 keys ...", &[("count", &count)]) } else { t("Sort the page on up to 3 keys ...").to_string() };
+                                if ui.button(label).clicked() {
+                                    actions.push(Action::OpenSort { ids: sorted.clone(), page: page_id });
+                                    ui.close_menu();
                                 }
                             });
                             if s.cat == Catalogue::Normal && !s.sample {
@@ -2813,18 +2929,19 @@ fn unoffered(ui: &mut egui::Ui, ctx: &egui::Context, s: &mut State, images: &mut
             ui.painter().text(bar.left_center() + egui::vec2(12.0, 9.0), egui::Align2::LEFT_CENTER, t("Reading the furni and the offers ..."), egui::FontId::proportional(11.0), game::MUTED);
             return;
         };
-        let search = s.panes[index].furni_search.trim().to_lowercase();
-        let shown: Vec<Furni> = list
-            .iter()
-            .filter(|f| search.is_empty() || f.item_name.to_lowercase().contains(&search) || f.public_name.to_lowercase().contains(&search) || f.id.to_string() == search)
-            .take(UNOFFERED_SHOWN)
-            .cloned()
-            .collect();
+        let shown: Vec<Furni> = matching_furni(&list, &s.panes[index].furni_search).take(UNOFFERED_SHOWN).cloned().collect();
+        // Ctrl+A over the list selects every furni the search finds, the ones not shown too.
+        let over = ui.rect_contains_pointer(ui.max_rect());
+        if over && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::A)) && !ctx.wants_keyboard_input() {
+            s.panes[index].furni_selected = matching_furni(&list, &s.panes[index].furni_search).map(|f| f.id).collect();
+        }
+        let selected_count = s.panes[index].furni_selected.len();
         let facts = if shown.len() == UNOFFERED_SHOWN {
             tf("{count} furni without an offer; the first {shown} shown, search to narrow it.", &[("count", &list.len().to_string()), ("shown", &UNOFFERED_SHOWN.to_string())])
         } else {
             tf("{count} furni without an offer.", &[("count", &list.len().to_string())])
         };
+        let facts = if selected_count > 0 { format!("{facts}  {}", tf("{count} selected.", &[("count", &selected_count.to_string())])) } else { facts };
         ui.painter().text(bar.left_center() + egui::vec2(12.0, 9.0), egui::Align2::LEFT_CENTER, facts, egui::FontId::proportional(11.0), game::MUTED);
         ui.add_space(8.0);
         let width = ui.available_width();
@@ -2866,7 +2983,9 @@ fn unoffered(ui: &mut egui::Ui, ctx: &egui::Context, s: &mut State, images: &mut
                             if !pane.furni_selected.contains(&furni.id) {
                                 pane.furni_selected = vec![furni.id];
                             }
-                            let ids: Vec<i64> = shown.iter().map(|f| f.id).filter(|id| pane.furni_selected.contains(id)).collect();
+                            // Every selected furni, in the list's order: also the ones the list does not show.
+                            let chosen: HashSet<i64> = pane.furni_selected.iter().copied().collect();
+                            let ids: Vec<i64> = list.iter().map(|f| f.id).filter(|id| chosen.contains(id)).collect();
                             egui::DragAndDrop::set_payload(ctx, DragFurni(ids));
                         } else if response.clicked() {
                             let modifiers = ctx.input(|i| i.modifiers);
@@ -2886,6 +3005,23 @@ fn unoffered(ui: &mut egui::Ui, ctx: &egui::Context, s: &mut State, images: &mut
             }
         });
     });
+}
+
+/// Whether the page search finds an offer: by the name shown, the furni's class name, the offer's catalogue name or
+/// its id (an empty search finds every offer).
+fn offer_matches(s: &State, offer: &Offer, search: &str) -> bool {
+    let search = search.trim().to_lowercase();
+    if search.is_empty() || offer.id.to_string() == search || offer.catalog_name.to_lowercase().contains(&search) {
+        return true;
+    }
+    let furni = first_furni(offer).and_then(|id| s.furni.get(&id));
+    furni.is_some_and(|f| f.item_name.to_lowercase().contains(&search)) || offer_name(offer, furni, &s.chat_styles).to_lowercase().contains(&search)
+}
+
+/// The furni of the Without offer list that the search finds: by class name, name or id.
+fn matching_furni<'a>(list: &'a [Furni], search: &str) -> impl Iterator<Item = &'a Furni> + 'a {
+    let search = search.trim().to_lowercase();
+    list.iter().filter(move |f| search.is_empty() || f.item_name.to_lowercase().contains(&search) || f.public_name.to_lowercase().contains(&search) || f.id.to_string() == search)
 }
 
 /// The furni editor: every items_base column of one furni, the flags as ticks, the rest in the table's order.
@@ -3571,8 +3707,22 @@ fn page_menu(ui: &mut egui::Ui, s: &State, id: i64, on_bar: bool, actions: &mut 
             pick(ui, &tf("Delete the {count} habbicon offers ...", &[("count", &habbicons.len().to_string())]), Action::DeleteOffers { ids: habbicons, page: id });
         }
     }
+    let under = s.pages.iter().filter(|p| p.parent_id == id && p.id != id).count();
+    if under > 1 {
+        pick(ui, &tf("Sort the {count} pages under it on up to 3 keys ...", &[("count", &under.to_string())]), Action::OpenPageSort(id));
+    }
+    // On a tab (a page whose parent is no page): sort the tabs themselves.
+    if let Some(top) = s.page(id).map(|p| p.parent_id).filter(|parent| s.page(*parent).is_none()) {
+        let tabs = s.pages.iter().filter(|p| p.parent_id == top && p.id != top).count();
+        if tabs > 1 {
+            pick(ui, &tf("Sort the {count} tabs on up to 3 keys ...", &[("count", &tabs.to_string())]), Action::OpenPageSort(top));
+        }
+    }
     if on_bar && s.offers.get(&id).is_some_and(|o| o.len() > 1) {
         pick(ui, t("Sort the furni by name"), Action::SortByName(id));
+    }
+    if let Some(offers) = s.offers.get(&id).filter(|o| o.len() > 1) {
+        pick(ui, t("Sort the furni on up to 3 keys ..."), Action::OpenSort { ids: offers.iter().map(|o| o.id).collect(), page: id });
     }
     ui.separator();
     pick(ui, t("Delete page ..."), Action::DeletePage(id));
@@ -3774,6 +3924,51 @@ fn offer_change_window(ctx: &egui::Context, palette: &Palette, s: &mut State, im
     }
 }
 
+/// The offers the sort window sorts, and the keys chosen so far.
+struct SortForm {
+    ids: Vec<i64>,
+    page: i64,
+    sort: OfferSort,
+}
+
+/// Sorts a page's offers (or a selection, in its own places) on up to three keys: first by, then by, then by.
+fn sort_window(ctx: &egui::Context, palette: &Palette, s: &mut State, actions: &mut Vec<Action>) {
+    let busy = s.busy;
+    let keys = SortKey::of(s.cat);
+    let Some(form) = s.sort_form.as_mut() else { return };
+    let title = tf("Sort {count} offers", &[("count", &form.ids.len().to_string())]);
+    match multi_sort::window(ctx, palette, "catalog-offers", &title, &title, &keys, &mut form.sort, busy) {
+        multi_sort::Outcome::Open => {}
+        multi_sort::Outcome::Close => s.sort_form = None,
+        multi_sort::Outcome::Apply(sort) => {
+            if let Some(form) = s.sort_form.take() {
+                s.last_sort = Some(sort);
+                actions.push(Action::SortOffers { ids: form.ids, page: form.page, sort });
+            }
+        }
+    }
+}
+
+/// Sorts the pages under a page (a heading, or a tab) on up to three keys.
+fn page_sort_window(ctx: &egui::Context, palette: &Palette, s: &mut State, actions: &mut Vec<Action>) {
+    let busy = s.busy;
+    let keys = PageKey::of(s.cat);
+    let Some((parent, sort)) = s.page_sort_form.as_mut() else { return };
+    let parent = *parent;
+    let caption = s.pages.iter().find(|p| p.id == parent).map(|p| p.caption.clone()).unwrap_or_else(|| t("the top level (the tabs)").to_string());
+    let count = s.pages.iter().filter(|p| p.parent_id == parent && p.id != parent).count();
+    let title = tf("Sort the {count} pages under {page}", &[("count", &count.to_string()), ("page", &caption)]);
+    match multi_sort::window(ctx, palette, "catalog-pages", &title, t("Sort the pages"), &keys, sort, busy) {
+        multi_sort::Outcome::Open => {}
+        multi_sort::Outcome::Close => s.page_sort_form = None,
+        multi_sort::Outcome::Apply(sort) => {
+            s.page_sort_form = None;
+            s.last_page_sort = Some(sort);
+            actions.push(Action::SortPages { parent, sort });
+        }
+    }
+}
+
 /// Adds to the status that the chat bubbles of deleted offers are no longer sold (the delete cleared their links).
 fn unlink_status(s: &mut State, linked: &[i64]) {
     if !linked.is_empty() {
@@ -3848,10 +4043,10 @@ fn chat_style_window(ctx: &egui::Context, palette: &Palette, s: &mut State, imag
 fn habbicon_sorts(count: usize) -> [(String, OfferSort); 4] {
     let count = count.to_string();
     [
-        (tf("Sort the {count} habbicon offers by name, A to Z", &[("count", &count)]), OfferSort::NameUp),
-        (tf("Sort the {count} habbicon offers by name, Z to A", &[("count", &count)]), OfferSort::NameDown),
-        (tf("Sort the {count} habbicon offers by price, cheapest first", &[("count", &count)]), OfferSort::Cheapest),
-        (tf("Sort the {count} habbicon offers by price, most expensive first", &[("count", &count)]), OfferSort::Dearest),
+        (tf("Sort the {count} habbicon offers by name, A to Z", &[("count", &count)]), OfferSort::NAME_UP),
+        (tf("Sort the {count} habbicon offers by name, Z to A", &[("count", &count)]), OfferSort::NAME_DOWN),
+        (tf("Sort the {count} habbicon offers by price, cheapest first", &[("count", &count)]), OfferSort::CHEAPEST),
+        (tf("Sort the {count} habbicon offers by price, most expensive first", &[("count", &count)]), OfferSort::DEAREST),
     ]
 }
 
@@ -4101,30 +4296,174 @@ fn shown_name(images: &Images, offer: &Offer, furni: Option<&Furni>) -> String {
     }
 }
 
-/// How a selection of offers is sorted.
+/// What offers can be sorted on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OfferSort {
-    NameUp,
-    NameDown,
-    Cheapest,
-    Dearest,
+enum SortKey {
+    /// The name the windows show: furnidata's (or the habbicon's, the chat bubble's), case blind.
+    Name,
+    /// The furni's class name (items_base.item_name), case blind.
+    ClassName,
+    /// Credits, then points.
+    Price,
+    /// Credits only first, then the points currency by number (0 duckets, 5 diamonds, ...).
+    Currency,
+    /// Habbo Club only first.
+    Hc,
+    /// Limited series first, the smallest series first.
+    Limited,
+    /// The furni's type (items_base.type): badge, effect, floor, wall, ... by its letter.
+    Type,
+    /// The offer's own name (catalog_items.catalog_name), case blind.
+    CatalogName,
+}
+
+impl multi_sort::Field for SortKey {
+    fn label(self) -> &'static str {
+        match self {
+            SortKey::Name => t("Name (furnidata)"),
+            SortKey::ClassName => t("Furni class name"),
+            SortKey::Price => t("Price"),
+            SortKey::Currency => t("Currency"),
+            SortKey::Hc => "HC",
+            SortKey::Limited => t("Limited (LTD)"),
+            SortKey::Type => t("Furni type"),
+            SortKey::CatalogName => t("Catalogue name"),
+        }
+    }
+
+    fn directions(self) -> [&'static str; 2] {
+        match self {
+            SortKey::Name | SortKey::ClassName | SortKey::CatalogName | SortKey::Type => multi_sort::alphabetical(),
+            SortKey::Price => [t("cheapest first"), t("most expensive first")],
+            SortKey::Currency => [t("credits first, then by currency number"), t("highest currency number first")],
+            SortKey::Hc => [t("HC first"), t("HC last")],
+            SortKey::Limited => [t("LTD first, smallest series first"), t("LTD last")],
+        }
+    }
+}
+
+impl SortKey {
+    const ALL: [SortKey; 8] =
+        [SortKey::Name, SortKey::ClassName, SortKey::CatalogName, SortKey::Type, SortKey::Price, SortKey::Currency, SortKey::Hc, SortKey::Limited];
+
+    /// The keys a catalogue has: the Builders Club sells free, one at a time, never HC or limited.
+    fn of(cat: Catalogue) -> Vec<SortKey> {
+        match cat {
+            Catalogue::Normal => SortKey::ALL.to_vec(),
+            _ => vec![SortKey::Name, SortKey::ClassName, SortKey::CatalogName, SortKey::Type],
+        }
+    }
+}
+
+/// How a selection of offers is sorted: up to three keys; then by id.
+type OfferSort = multi_sort::Sort<SortKey>;
+
+/// What the pages under a page can be sorted on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PageKey {
+    Caption,
+    CaptionSave,
+    Id,
+    Layout,
+    Icon,
+    MinRank,
+    Visible,
+    Enabled,
+    Order,
+}
+
+impl multi_sort::Field for PageKey {
+    fn label(self) -> &'static str {
+        match self {
+            PageKey::Caption => t("Page name (caption)"),
+            PageKey::CaptionSave => t("Internal name (caption_save)"),
+            PageKey::Id => t("Page id"),
+            PageKey::Layout => t("Layout"),
+            PageKey::Icon => t("Icon number"),
+            PageKey::MinRank => t("Minimum rank"),
+            PageKey::Visible => t("Shown or hidden"),
+            PageKey::Enabled => t("On or off"),
+            PageKey::Order => t("Order now"),
+        }
+    }
+
+    fn directions(self) -> [&'static str; 2] {
+        match self {
+            PageKey::Caption | PageKey::CaptionSave | PageKey::Layout => multi_sort::alphabetical(),
+            PageKey::Id | PageKey::Icon | PageKey::MinRank | PageKey::Order => multi_sort::numeric(),
+            PageKey::Visible => [t("shown first"), t("hidden first")],
+            PageKey::Enabled => [t("on first"), t("off first")],
+        }
+    }
+}
+
+impl PageKey {
+    /// The keys a catalogue has: the Builders Club pages have no internal name or rank of their own.
+    pub(super) fn of(cat: Catalogue) -> Vec<PageKey> {
+        let all = [PageKey::Caption, PageKey::CaptionSave, PageKey::Id, PageKey::Layout, PageKey::Icon, PageKey::MinRank, PageKey::Visible, PageKey::Enabled, PageKey::Order];
+        all.into_iter().filter(|k| cat == Catalogue::Normal || !matches!(k, PageKey::CaptionSave | PageKey::MinRank)).collect()
+    }
+}
+
+/// How the pages under a page are sorted: up to three keys; then as they are now.
+pub(super) type PageSort = multi_sort::Sort<PageKey>;
+
+/// The pages under `parent`, in their new order: on the keys of `sort`, equal ones as they are now (order_num, id).
+pub(super) fn sorted_pages(pages: &[Page], parent: i64, sort: &PageSort) -> Vec<i64> {
+    let mut under: Vec<&Page> = pages.iter().filter(|p| p.parent_id == parent && p.id != parent).collect();
+    under.sort_by_key(|p| (p.order_num, p.id));
+    sort.apply(&mut under, |a, b, key| match key {
+        PageKey::Caption => multi_sort::text(&a.caption, &b.caption),
+        PageKey::CaptionSave => multi_sort::text(&a.caption_save, &b.caption_save),
+        PageKey::Id => a.id.cmp(&b.id),
+        PageKey::Layout => multi_sort::text(&a.layout, &b.layout),
+        PageKey::Icon => a.icon_image.cmp(&b.icon_image),
+        PageKey::MinRank => a.min_rank.cmp(&b.min_rank),
+        PageKey::Visible => b.visible.cmp(&a.visible),
+        PageKey::Enabled => b.enabled.cmp(&a.enabled),
+        PageKey::Order => (a.order_num, a.id).cmp(&(b.order_num, b.id)),
+    });
+    under.into_iter().map(|p| p.id).collect()
+}
+
+impl OfferSort {
+    const NAME_UP: OfferSort = multi_sort::Sort([Some((SortKey::Name, false)), None, None]);
+    const NAME_DOWN: OfferSort = multi_sort::Sort([Some((SortKey::Name, true)), None, None]);
+    const CHEAPEST: OfferSort = multi_sort::Sort([Some((SortKey::Price, false)), Some((SortKey::Name, false)), None]);
+    const DEAREST: OfferSort = multi_sort::Sort([Some((SortKey::Price, true)), Some((SortKey::Name, false)), None]);
 }
 
 /// The page's offers in their new order: the ones of `ids` sorted in the places they had, the others where they are.
-/// By name (`name`: as the windows show it, case blind), or by price (credits, then points, then name); then by id.
-fn sorted_offers(offers: &[Offer], ids: &[i64], sort: OfferSort, name: impl Fn(&Offer) -> String) -> Vec<i64> {
-    let mut chosen: Vec<(&Offer, String)> = offers.iter().filter(|o| ids.contains(&o.id)).map(|o| (o, name(o).to_lowercase())).collect();
-    chosen.sort_by(|(a, a_name), (b, b_name)| {
-        let price = |o: &Offer| (o.cost_credits, o.cost_points);
-        let first = match sort {
-            OfferSort::NameUp => a_name.cmp(b_name),
-            OfferSort::NameDown => b_name.cmp(a_name),
-            OfferSort::Cheapest => price(a).cmp(&price(b)).then(a_name.cmp(b_name)),
-            OfferSort::Dearest => price(b).cmp(&price(a)).then(a_name.cmp(b_name)),
-        };
-        first.then(a.id.cmp(&b.id))
+/// `name`: the name the windows show; `furni`: the furni's class name and type.
+fn sorted_offers(offers: &[Offer], ids: &[i64], sort: OfferSort, name: impl Fn(&Offer) -> String, furni: impl Fn(&Offer) -> (String, String)) -> Vec<i64> {
+    let mut chosen: Vec<(&Offer, String, (String, String))> = offers
+        .iter()
+        .filter(|o| ids.contains(&o.id))
+        .map(|o| {
+            let (class, kind) = furni(o);
+            (o, name(o).to_lowercase(), (class.to_lowercase(), kind))
+        })
+        .collect();
+    chosen.sort_by(|left, right| {
+        let order = sort.compare(left, right, |(a, a_name, (a_class, a_kind)), (b, b_name, (b_class, b_kind)), key| match key {
+                SortKey::Name => a_name.cmp(b_name),
+                SortKey::ClassName => a_class.cmp(b_class),
+                SortKey::CatalogName => a.catalog_name.to_lowercase().cmp(&b.catalog_name.to_lowercase()),
+                SortKey::Type => a_kind.cmp(b_kind),
+                SortKey::Price => (a.cost_credits, a.cost_points).cmp(&(b.cost_credits, b.cost_points)),
+                SortKey::Currency => {
+                    let currency = |o: &Offer| if o.cost_points > 0 { o.points_type } else { -1 };
+                    currency(a).cmp(&currency(b))
+                }
+                SortKey::Hc => b.club_only.cmp(&a.club_only),
+                SortKey::Limited => {
+                    let series = |o: &Offer| (o.limited_stack <= 0, o.limited_stack);
+                    series(a).cmp(&series(b))
+                }
+        });
+        order.then(left.0.id.cmp(&right.0.id))
     });
-    let chosen: Vec<&Offer> = chosen.into_iter().map(|(o, _)| o).collect();
+    let chosen: Vec<&Offer> = chosen.into_iter().map(|(o, _, _)| o).collect();
     let mut next = chosen.into_iter();
     offers.iter().map(|o| if ids.contains(&o.id) { next.next().map(|c| c.id).unwrap_or(o.id) } else { o.id }).collect()
 }
@@ -4670,13 +5009,108 @@ mod tests {
         let page = [offer(1, 20, 0), offer(2, 99, 0), offer(3, 5, 0), offer(4, 5, 100), offer(5, 1, 0)];
         // 2 and 5 stay; 1, 3 and 4 share their three places by price.
         let name = |o: &Offer| o.catalog_name.clone();
-        assert_eq!(sorted_offers(&page, &[1, 3, 4], OfferSort::Cheapest, name), [3, 2, 4, 1, 5]);
-        assert_eq!(sorted_offers(&page, &[1, 3, 4], OfferSort::Dearest, name), [1, 2, 4, 3, 5]);
-        assert_eq!(sorted_offers(&page, &[1, 2, 3, 4, 5], OfferSort::Cheapest, name), [5, 3, 4, 1, 2]);
+        let none = |_: &Offer| (String::new(), String::new());
+        assert_eq!(sorted_offers(&page, &[1, 3, 4], OfferSort::CHEAPEST, name, none), [3, 2, 4, 1, 5]);
+        assert_eq!(sorted_offers(&page, &[1, 3, 4], OfferSort::DEAREST, name, none), [1, 2, 4, 3, 5]);
+        assert_eq!(sorted_offers(&page, &[1, 2, 3, 4, 5], OfferSort::CHEAPEST, name, none), [5, 3, 4, 1, 2]);
         // By the name shown, case blind.
         let shown = |o: &Offer| ["", "Zebra", "apple", "Mango", "banana", "cherry"][o.id as usize].to_string();
-        assert_eq!(sorted_offers(&page, &[1, 2, 3, 4], OfferSort::NameUp, shown), [2, 4, 3, 1, 5]);
-        assert_eq!(sorted_offers(&page, &[1, 2, 3, 4], OfferSort::NameDown, shown), [1, 3, 4, 2, 5]);
+        assert_eq!(sorted_offers(&page, &[1, 2, 3, 4], OfferSort::NAME_UP, shown, none), [2, 4, 3, 1, 5]);
+        assert_eq!(sorted_offers(&page, &[1, 2, 3, 4], OfferSort::NAME_DOWN, shown, none), [1, 3, 4, 2, 5]);
+    }
+
+    #[test]
+    fn select_all_takes_every_furni_the_search_finds() {
+        let furni = |id: i64, class: &str, name: &str| Furni { id, item_name: class.into(), public_name: name.into(), ..Furni::default() };
+        let list = [furni(1, "chair_norja", "Norja Chair"), furni(2, "bed_polyfon", "Double Bed"), furni(3, "rare_chair", "Throne"), furni(42, "x", "y")];
+        let ids = |search: &str| matching_furni(&list, search).map(|f| f.id).collect::<Vec<_>>();
+        assert_eq!(ids("CHAIR"), [1, 3]);
+        assert_eq!(ids("42"), [42]);
+        assert_eq!(ids(" "), [1, 2, 3, 42]);
+    }
+
+    #[test]
+    fn the_page_search_finds_offers_by_name_class_or_id() {
+        let mut s = State::default();
+        s.furni.insert(7, Furni { id: 7, item_name: "chair_norja".into(), public_name: "Norja Seat".into(), ..Furni::default() });
+        let offer = |id: i64, name: &str, items: &str| Offer { id, catalog_name: name.into(), item_ids: items.into(), ..Offer::default() };
+        let offers = [offer(1, "offer_a", "7"), offer(2, "big_chair", ""), offer(3, "bed", "")];
+        let found = |search: &str| offers.iter().filter(|o| offer_matches(&s, o, search)).map(|o| o.id).collect::<Vec<_>>();
+        assert_eq!(found("Chair"), [1, 2]);
+        assert_eq!(found("norja seat"), [1]);
+        assert_eq!(found("3"), [3]);
+        assert_eq!(found(""), [1, 2, 3]);
+    }
+
+    #[test]
+    fn the_pages_under_a_heading_sort_on_three_keys() {
+        let page = |id: i64, parent: i64, caption: &str, layout: &str, visible: bool, order: i64| Page {
+            id,
+            parent_id: parent,
+            caption: caption.into(),
+            layout: layout.into(),
+            visible,
+            order_num: order,
+            ..Page::default()
+        };
+        let pages = [
+            page(1, -1, "Furni", "default_3x3", true, 1),
+            page(2, 1, "plastic", "default_3x3", true, 1),
+            page(3, 1, "Area", "spaces", true, 2),
+            page(4, 1, "Mode", "default_3x3", false, 3),
+            page(5, 1, "area", "default_3x3", true, 4),
+            page(6, 3, "Not under Furni", "default_3x3", true, 1),
+        ];
+        assert_eq!(sorted_pages(&pages, 1, &PageSort::of(&[(PageKey::Caption, false)])), [3, 5, 4, 2]);
+        assert_eq!(sorted_pages(&pages, 1, &PageSort::of(&[(PageKey::Visible, false), (PageKey::Layout, true), (PageKey::Caption, false)])), [3, 5, 2, 4]);
+        assert_eq!(sorted_pages(&pages, 1, &PageSort::of(&[(PageKey::Order, true)])), [5, 4, 3, 2]);
+    }
+
+    #[test]
+    fn three_keys_sort_in_turn() {
+        let offer = |id: i64, class: &str, club: bool, ltd: i64, points: i64, kind: i64| Offer {
+            id,
+            catalog_name: class.into(),
+            club_only: club,
+            limited_stack: ltd,
+            cost_points: points,
+            points_type: kind,
+            ..Offer::default()
+        };
+        let page = [
+            offer(1, "chair", false, 0, 0, 0),
+            offer(2, "Bed", true, 0, 0, 0),
+            offer(3, "chair", true, 100, 5, 5),
+            offer(4, "bed", false, 10, 3, 0),
+            offer(5, "chair", true, 0, 0, 0),
+        ];
+        let all = [1, 2, 3, 4, 5];
+        let class = |o: &Offer| (o.catalog_name.clone(), String::new());
+        let none = |_: &Offer| String::new();
+        let sort = |keys: &[(SortKey, bool)]| OfferSort::of(keys);
+        // Class name, then HC first, then LTD first: equal ones by id.
+        let by = sort(&[(SortKey::ClassName, false), (SortKey::Hc, false), (SortKey::Limited, false)]);
+        assert_eq!(sorted_offers(&page, &all, by, none, class), [2, 4, 3, 5, 1]);
+        // Class name Z to A, then HC last.
+        let by = sort(&[(SortKey::ClassName, true), (SortKey::Hc, true)]);
+        assert_eq!(sorted_offers(&page, &all, by, none, class), [1, 3, 5, 4, 2]);
+        // LTD first, the smallest series first; then credits only before duckets (0) before diamonds (5).
+        assert_eq!(sorted_offers(&page, &all, sort(&[(SortKey::Limited, false)]), none, class), [4, 3, 1, 2, 5]);
+        assert_eq!(sorted_offers(&page, &all, sort(&[(SortKey::Currency, false)]), none, class), [1, 2, 5, 4, 3]);
+        assert_eq!(sorted_offers(&page, &all, sort(&[(SortKey::Currency, true)]), none, class), [3, 4, 1, 2, 5]);
+    }
+
+    #[test]
+    fn the_builders_club_sorts_on_three_keys_of_its_own() {
+        let keys = SortKey::of(Catalogue::Builders);
+        assert_eq!(keys, [SortKey::Name, SortKey::ClassName, SortKey::CatalogName, SortKey::Type]);
+        let offer = |id: i64, name: &str| Offer { id, catalog_name: name.into(), ..Offer::default() };
+        let page = [offer(1, "b_chair"), offer(2, "a_poster"), offer(3, "a_chair"), offer(4, "b_chair")];
+        let kind = |o: &Offer| (String::new(), if o.catalog_name.ends_with("poster") { "i" } else { "s" }.to_string());
+        let shown = |o: &Offer| ["", "Chair", "Poster", "Chair", "Armchair"][o.id as usize].to_string();
+        // Floor before wall (A to Z on the letter is i, s: Z to A puts s first), then the name shown, then the catalogue name.
+        let by = OfferSort::of(&[(SortKey::Type, true), (SortKey::Name, false), (SortKey::CatalogName, false)]);
+        assert_eq!(sorted_offers(&page, &[1, 2, 3, 4], by, shown, kind), [4, 3, 1, 2]);
     }
 
     #[test]
