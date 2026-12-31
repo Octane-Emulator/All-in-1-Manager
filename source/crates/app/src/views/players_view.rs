@@ -749,7 +749,7 @@ fn header(ui: &mut egui::Ui, palette: &Palette, s: &mut State, shared: &Shared, 
             if ui.add(widgets::secondary_button(t("Back"))).clicked() {
                 shared.request(Request::Go(AppPage::Dashboard));
             }
-            if ui.add_enabled(s.session.is_some() && !s.busy, small(t("Refresh"))).clicked() {
+            if widgets::button(ui, s.session.is_some() && !s.busy, widgets::Look::Small, t("Refresh")).clicked() {
                 actions.push(Action::Refresh);
             }
             if s.login_visible && ui.add(widgets::primary_button(t("Log in to MariaDB"))).clicked() {
@@ -791,7 +791,7 @@ fn list(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut Vec<A
     let mut enter = false;
     ui.horizontal(|ui| {
         enter |= field(ui, &mut s.query, t("Name or id"), (ui.available_width() - 80.0).max(120.0));
-        if ui.add_enabled(ready, small(t("Search"))).clicked() {
+        if widgets::button(ui, ready, widgets::Look::Small, t("Search")).clicked() {
             enter = true;
         }
     });
@@ -807,11 +807,11 @@ fn list(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut Vec<A
     ui.horizontal(|ui| {
         let number = s.page_number;
         let more = s.page.as_ref().is_some_and(|p| p.more);
-        if ui.add_enabled(ready && number > 0 && s.page.is_some(), small(t("Previous"))).clicked() {
+        if widgets::button(ui, ready && number > 0 && s.page.is_some(), widgets::Look::Small, t("Previous")).clicked() {
             actions.push(Action::Search(number - 1, false));
         }
         ui.label(RichText::new(tf("Page {page}", &[("page", &(number + 1).to_string())])).size(12.5));
-        if ui.add_enabled(ready && more, small(t("Next"))).clicked() {
+        if widgets::button(ui, ready && more, widgets::Look::Small, t("Next")).clicked() {
             actions.push(Action::Search(number + 1, false));
         }
     });
@@ -1073,7 +1073,7 @@ fn staff(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut Vec<
             for clone in &s.extra.clones {
                 ui.label(RichText::new(format!("{} ({})", clone.name, clone.id)).size(12.5));
                 ui.label(RichText::new(if clone.last_online > 0 { hk::when(clone.last_online) } else { "-".into() }).size(12.5));
-                if ui.add_enabled(ready, small(t("Open"))).clicked() {
+                if widgets::button(ui, ready, widgets::Look::Small, t("Open")).clicked() {
                     actions.push(Action::Open(clone.id));
                 }
                 ui.end_row();
@@ -1094,7 +1094,7 @@ fn staff(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut Vec<
         None => {
             ui.horizontal(|ui| {
                 widgets::muted(ui, palette, t("Hidden, as in the hotel's panel."), 12.5);
-                if ui.add_enabled(ready, small(t("Reveal"))).clicked() {
+                if widgets::button(ui, ready, widgets::Look::Small, t("Reveal")).clicked() {
                     actions.push(Action::Reveal(id));
                 }
             });
@@ -1161,7 +1161,7 @@ fn staff(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut Vec<
                     widgets::muted(ui, palette, &format!("{} · {}", note.author, hk::when(note.created_at)), 11.5);
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                    if ui.add_enabled(ready, small(t("Delete"))).clicked() {
+                    if widgets::button(ui, ready, widgets::Look::Small, t("Delete")).clicked() {
                         actions.push(Action::Housekeeping(id, name.clone(), Hk::DeleteNote { user: id, note: note.id }));
                     }
                 });
@@ -1172,7 +1172,7 @@ fn staff(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut Vec<
     ui.horizontal_top(|ui| {
         let width = (ui.available_width() - 110.0).clamp(160.0, 530.0);
         ui.add_sized([width, 48.0], egui::TextEdit::multiline(&mut s.inputs.note).hint_text(t("A note only staff see")));
-        if ui.add_enabled(ready && !s.inputs.note.trim().is_empty(), small(t("Add note"))).clicked() {
+        if widgets::button(ui, ready && !s.inputs.note.trim().is_empty(), widgets::Look::Small, t("Add note")).clicked() {
             actions.push(Action::Housekeeping(id, name.clone(), Hk::AddNote { user: id, note: s.inputs.note.clone() }));
         }
     });
@@ -1213,7 +1213,7 @@ fn controls(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut V
             action_label(ui, t("Credits"));
             let enter = field(ui, &mut inputs.credits, t("Amount"), control);
             ui.horizontal(|ui| {
-                if (ui.add_enabled(ready, button(t("Give"))).clicked() || enter) && ready {
+                if (widgets::enabled(ui, ready, button(t("Give"))).clicked() || enter) && ready {
                     send(Rcon::GiveCredits(number(&inputs.credits)));
                 }
             });
@@ -1246,7 +1246,7 @@ fn controls(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut V
             ui.vertical(|ui| {
                 // The button beside the amount, on the second line.
                 ui.add_space(ROW + 6.0);
-                if (ui.add_enabled(ready, button(t("Give"))).clicked() || enter) && ready {
+                if (widgets::enabled(ui, ready, button(t("Give"))).clicked() || enter) && ready {
                     let kind = inputs.points_type.trim().parse::<i64>().unwrap_or(5);
                     send(Rcon::GivePoints(kind, number(&inputs.points)));
                 }
@@ -1258,7 +1258,7 @@ fn controls(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut V
             action_label(ui, t("Badge"));
             let enter = field(ui, &mut inputs.badge, t("Badge code"), control);
             ui.horizontal(|ui| {
-                if (ui.add_enabled(ready, button(t("Give"))).clicked() || enter) && ready {
+                if (widgets::enabled(ui, ready, button(t("Give"))).clicked() || enter) && ready {
                     send(Rcon::GiveBadge(inputs.badge.trim().to_string()));
                 }
             });
@@ -1277,7 +1277,7 @@ fn controls(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut V
                 }
             });
             ui.horizontal(|ui| {
-                if ui.add_enabled(ready && !s.ranks.is_empty(), button(t("Set rank"))).clicked() {
+                if widgets::enabled(ui, ready && !s.ranks.is_empty(), button(t("Set rank"))).clicked() {
                     send(Rcon::SetRank(chosen));
                 }
             });
@@ -1295,10 +1295,10 @@ fn controls(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut V
                 }
             });
             ui.horizontal(|ui| {
-                if ui.add_enabled(ready, button(t("Mute"))).clicked() {
+                if widgets::enabled(ui, ready, button(t("Mute"))).clicked() {
                     send(Rcon::Mute(MUTE_LENGTHS[chosen]));
                 }
-                if ui.add_enabled(ready && muted, button(t("Unmute"))).on_disabled_hover_text(t("The player is not muted.")).clicked() {
+                if widgets::enabled(ui, ready && muted, button(t("Unmute"))).on_disabled_hover_text(t("The player is not muted.")).clicked() {
                     send(Rcon::Unmute);
                 }
             });
@@ -1335,10 +1335,10 @@ fn controls(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut V
             ui.vertical(|ui| {
                 ui.add_space(ROW + 6.0);
                 ui.horizontal(|ui| {
-                    if (ui.add_enabled(ready, button(t("Ban"))).clicked() || enter) && ready {
+                    if (widgets::enabled(ui, ready, button(t("Ban"))).clicked() || enter) && ready {
                         send(Rcon::Ban(BAN_LENGTHS[ban_length], inputs.ban_reason.clone(), ban_kind));
                     }
-                    if ui.add_enabled(ready && banned, button(t("Lift the bans"))).on_disabled_hover_text(t("The player has no active ban.")).clicked() {
+                    if widgets::enabled(ui, ready && banned, button(t("Lift the bans"))).on_disabled_hover_text(t("The player has no active ban.")).clicked() {
                         send(Rcon::Unban);
                     }
                 });
@@ -1369,7 +1369,7 @@ fn controls(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut V
                 });
             });
             ui.horizontal(|ui| {
-                if ui.add_enabled(ready && chosen > 0, button(t("Give"))).on_hover_text(t("The rank for a while; the rank before it comes back by itself.")).clicked() {
+                if widgets::enabled(ui, ready && chosen > 0, button(t("Give"))).on_hover_text(t("The rank for a while; the rank before it comes back by itself.")).clicked() {
                     hk_send(Hk::TemporaryRank { user: id, rank: chosen, seconds: RANK_LENGTHS[length] });
                 }
             });
@@ -1388,7 +1388,7 @@ fn controls(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut V
                 .inner;
             ui.horizontal(|ui| {
                 let hint = t("1 to 100 copies, into the inventory: a player who is online sees them in the open inventory at once. Floor and wall furni only.");
-                if (ui.add_enabled(ready, button(t("Give"))).on_hover_text(hint).clicked() || enter) && ready {
+                if (widgets::enabled(ui, ready, button(t("Give"))).on_hover_text(hint).clicked() || enter) && ready {
                     let quantity = if inputs.item_quantity.trim().is_empty() { 1 } else { number(&inputs.item_quantity) };
                     send(Rcon::GiveFurni(players_admin::Furni::parse(&inputs.item), quantity));
                 }
@@ -1421,7 +1421,7 @@ fn controls(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut V
             ui.vertical(|ui| {
                 ui.add_space(ROW + 6.0);
                 let hint = t("Straight into the pet inventory. The type is a pet_actions pet_type (0 dog, 1 cat, 15 horse); monster plants, gnomes and leprechauns cannot be given here.");
-                if (ui.add_enabled(ready, button(t("Give"))).on_hover_text(hint).clicked() || enter) && ready {
+                if (widgets::enabled(ui, ready, button(t("Give"))).on_hover_text(hint).clicked() || enter) && ready {
                     send(Rcon::GivePet(players_admin::Pet {
                         kind: number(&inputs.pet_type),
                         race: number(&inputs.pet_race),
@@ -1454,7 +1454,7 @@ fn controls(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut V
                     }
                 });
                 let hint = t("Into the effects list, as buying it that many times. For good, or lasting that long once it is switched on.");
-                if (ui.add_enabled(ready, button(t("Give"))).on_hover_text(hint).clicked() || enter) && ready {
+                if (widgets::enabled(ui, ready, button(t("Give"))).on_hover_text(hint).clicked() || enter) && ready {
                     let amount = if inputs.effect_amount.trim().is_empty() { 1 } else { number(&inputs.effect_amount) };
                     send(Rcon::GiveEffect(number(&inputs.effect), EFFECT_LENGTHS[length], amount));
                 }
@@ -1466,7 +1466,7 @@ fn controls(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut V
             action_label(ui, t("Club"));
             let enter = field(ui, &mut inputs.club_days, t("Days from now (0 ends it)"), control);
             ui.horizontal(|ui| {
-                if (ui.add_enabled(ready && !inputs.club_days.trim().is_empty(), button(t("Set"))).clicked() || enter) && ready {
+                if (widgets::enabled(ui, ready && !inputs.club_days.trim().is_empty(), button(t("Set"))).clicked() || enter) && ready {
                     hk_send(Hk::SetClub { user: id, days: number(&inputs.club_days) });
                 }
             });
@@ -1490,7 +1490,7 @@ fn controls(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut V
                 })
                 .inner;
             ui.horizontal(|ui| {
-                if (ui.add_enabled(ready, button(t("Lock"))).clicked() || enter) && ready {
+                if (widgets::enabled(ui, ready, button(t("Lock"))).clicked() || enter) && ready {
                     hk_send(Hk::TradeLock { user: id, hours: TRADE_HOURS[length], reason: inputs.trade_reason.clone() });
                 }
             });
@@ -1502,7 +1502,7 @@ fn controls(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut V
             let enter = field(ui, &mut inputs.kick_reason, t("Reason the player sees"), control);
             let hint = if online { "" } else { t("Only to a player who is online.") };
             ui.horizontal(|ui| {
-                if (ui.add_enabled(ready && online, button(t("Kick"))).on_disabled_hover_text(hint).clicked() || (enter && online)) && ready {
+                if (widgets::enabled(ui, ready && online, button(t("Kick"))).on_disabled_hover_text(hint).clicked() || (enter && online)) && ready {
                     hk_send(Hk::Kick { user: id, reason: inputs.kick_reason.clone() });
                 }
             });
@@ -1516,7 +1516,7 @@ fn controls(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut V
                 widgets::muted(ui, palette, t("A new random password, shown once."), 12.5);
             });
             ui.horizontal(|ui| {
-                if ui.add_enabled(ready, button(t("Reset"))).clicked() {
+                if widgets::enabled(ui, ready, button(t("Reset"))).clicked() {
                     hk_send(Hk::ResetPassword { user: id });
                 }
             });
@@ -1530,10 +1530,10 @@ fn controls(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut V
                 ui.spacing_mut().item_spacing.y = 6.0;
                 let hint = if online { "" } else { t("Only to a player who is online.") };
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(ready && online, button(t("Send alert"))).on_disabled_hover_text(hint).clicked() {
+                    if widgets::enabled(ui, ready && online, button(t("Send alert"))).on_disabled_hover_text(hint).clicked() {
                         send(Rcon::Alert(inputs.alert.trim().to_string()));
                     }
-                    if ui.add_enabled(ready && online, button(t("Disconnect"))).on_disabled_hover_text(hint).clicked() {
+                    if widgets::enabled(ui, ready && online, button(t("Disconnect"))).on_disabled_hover_text(hint).clicked() {
                         send(Rcon::Disconnect);
                     }
                 });

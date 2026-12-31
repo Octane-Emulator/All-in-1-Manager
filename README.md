@@ -1691,6 +1691,9 @@ page has the rest:
   under it, and the top level (the tabs). **Sort ...** on a heading puts the pages directly under it in a new order on
   up to 3 keys (page name, internal name, page id, layout, icon number, minimum rank, shown or hidden, on or off, the
   order now), in one transaction; **History** undoes it and **Publish** shows it in the hotel.
+  Below the headings, **Furni on a page**: find a page by name or id and **Sort furni ...** puts its offers in a new
+  order on up to 3 keys, the same keys as the Catalogue explorer (name, class name, catalogue name, furni type, price,
+  currency, HC, limited; the Builders Club the first four; a club gift page the days of HC needed and the VIP mark), numbered 1, 2, 3 ... in one transaction.
 - **Everything a search finds at once**: in **Club gifts**, **Add all found (N)** above the search results adds every
   furni found that is not a gift yet (and **Tick all found (N)** in **Choose HC furni ...**); in a bundle's **Add furni
   ...** and **Add an offer ...**, **Add all found (N)** puts every result in it (one already in it counts once more).
@@ -1700,8 +1703,22 @@ page has the rest:
   (name, class name, furni or offer, how many, id; **Save** keeps it), in **Limited** (catalogue name, page, sold,
   series size, left to sell, offer id) and above **Offers that sell the same furni** in **Checks** (catalogue name,
   page, price, currency, HC, LTD, offer id: the offers in each group, then the groups by their first offer) and above
-  the **health check** in **Checks** (catalogue or Builders Club, page or offer id, name, the wrong value: inside each
-  kind of problem). The last three only change how the list is shown (**As loaded** goes back); nothing is written.
+  the **health check** in **Checks** (catalogue or Builders Club, page or offer id, name, the wrong value, **Club gifts**
+  first or last, **HC days needed**: inside each kind of problem). The last three only change how the list is shown
+  (**As loaded** goes back); nothing is written.
+- **Club gifts in the health check**: besides what the emulator's own check finds, the health check reports club gift
+  pages the emulator does not use (hidden, disabled or staff only: `MANAGER_CLUB_GIFT_PAGE_IGNORED`), gifts whose HC
+  days (extradata) are not a whole number of 0 or more, which the emulator reads as 0 (`MANAGER_CLUB_GIFT_DAYS_INVALID`),
+  gifts that are not one furni (`MANAGER_CLUB_GIFT_NOT_ONE_FURNI`) and gifts with a price, which members never pay
+  (`MANAGER_CLUB_GIFT_PRICED`). Every problem on a club gift page or one of its gifts, the emulator's own and the
+  missing furni files too, carries a **Club gift** mark, and sorting on **Club gifts** and **HC days needed** puts them
+  together in the order of the days a member needs. The Builders Club has no club gifts.
+  **Fix the club gifts (N) ...** above the list fixes them after asking, in one transaction with one History row
+  (History undoes it): a club gift page the emulator does not use becomes visible, enabled and open to every rank, but
+  only the first and only when no club gift page is in use (a second would show the gifts twice); HC days that are not
+  a number become 0, which the emulator reads already; a gift of several furni, or of more than one, becomes its first
+  furni, one of it (an `@` reference: the first furni of the offer it names); a gift's price becomes 0. What it cannot
+  fix (a second page, an `@` to an offer without furni) stays in the list. **Publish** shows it in the hotel.
 - **Club gifts** (the second tab): the free gifts Habbo Club members choose in the catalogue. A member gets one gift
   for every started 31 days of HC (all their HC time, earlier memberships too) minus the gifts already taken
   (`users_settings.hc_gifts_claimed`). The gifts are the offers of the page with the layout `club_gift`: the emulator
@@ -1839,7 +1856,9 @@ only first, then by points_type: duckets 0, diamonds 5, ...), **HC** (club_only 
 (limited series first, the smallest series first, or last). For example furni class name, then HC first, then LTD
 first. Offers equal on all keys stay in id order; the window remembers the last keys. The Builders Club explorer
 combines its own four keys the same way, up to three at once: the furnidata name, the class name, the catalogue name and
-the furni type (it sells free and never HC or limited).
+the furni type (it sells free and never HC or limited). On a club gift page (layout `club_gift`) the keys are the
+gifts' own: the name, the class name, the catalogue name, **HC days needed** (fewest or most first) and **VIP mark**
+(first or last), so the gifts can be put in the order of the days a member needs, as the Club gifts tab does.
 The icons come from the downloaded assets (**Habbo assets** and the Nitro retro profiles); an icon those do not have
 (furni imported on the server only, Wired boxes newer than your download) is fetched from the server's gamedata
 `icons/` folder, only for the furni on screen. A page icon (`icon_<n>.png`) this computer lacks comes from the server's

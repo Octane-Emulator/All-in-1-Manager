@@ -21,7 +21,7 @@ use aio_remote::Server;
 use eframe::egui::{self, RichText};
 use parking_lot::Mutex;
 
-use super::catalog_explorer::{sorted_pages, PageKey, PageSort};
+use super::catalog_explorer::{first_furni, opening_sort, page_layout, sorted_offers, sorted_pages, OfferSort, PageKey, PageSort, SortKey};
 use super::multi_sort::{self, Sort};
 use super::sql_editor::login::{self, Outcome, Prompt};
 use crate::gui::dialogs::Choice;
@@ -90,6 +90,8 @@ struct State {
     merge: merge::MergeTool,
     /// The furni interactions merges changed, by the history revision they were written with (for undo).
     interaction_records: std::collections::BTreeMap<i64, Vec<catalog_merge::InteractionChange>>,
+    /// The history operations whose changes are being read.
+    changes_loading: std::collections::HashSet<i64>,
     tab: Tab,
     /// The front page slots as loaded, and as edited (None until the tab is opened).
     featured: Option<Vec<FeaturedRow>>,
@@ -147,7 +149,8 @@ struct State {
     login_visible: bool,
     database: String,
     subtitle: String,
-    pages: Vec<Page>,
+    /// Shared: the front page tab reads it every frame (thousands of pages), so a copy is only a count.
+    pages: Arc<Vec<Page>>,
     /// The Pages tab: which catalogue, the Builders Club pages (None until shown), the search, the heading whose
     /// pages are being sorted (with its catalogue and keys), and the keys chosen last.
     order_cat: Catalogue,
@@ -155,6 +158,11 @@ struct State {
     order_search: String,
     order_form: Option<(Catalogue, i64, PageSort)>,
     last_order: Option<PageSort>,
+    /// The Page order tab's furni sort: the page search, the page whose furni are being sorted (with its catalogue and
+    /// keys), and the keys chosen last.
+    furni_page_search: String,
+    furni_form: Option<(Catalogue, i64, OfferSort)>,
+    last_furni_sort: Option<OfferSort>,
     busy: bool,
     /// Saved since the last publish: the hotel still shows the old catalogue.
     unpublished: bool,
@@ -316,7 +324,7 @@ impl Ctl {
             match loaded {
                 Ok(pages) => {
                     s.status = Status::ok(tf("{count} pages.", &[("count", &pages.len().to_string())]));
-                    s.pages = pages;
+                    s.pages = Arc::new(pages);
                 }
                 Err(error) => s.status = Status::error(error.to_string()),
             }
@@ -341,7 +349,7 @@ impl Ctl {
         let Some((generation, session, database)) = self.session() else { return };
         let (order, caption) = {
             let s = self.lock();
-            let pages = if cat == Catalogue::Builders { s.bc_pages.clone().unwrap_or_default() } else { s.pages.clone() };
+            let pages = if cat == Catalogue::Builders { s.bc_pages.clone().unwrap_or_default() } else { s.pages.to_vec() };
             (sorted_pages(&pages, parent, &sort), heading_name(&pages, parent))
         };
         if order.len() < 2 {
@@ -367,6 +375,48 @@ impl Ctl {
         } else {
             self.load_pages().await;
         }
+    }
+
+    /// Sorts the furni (offers) of a page on up to 3 keys: they are numbered 1, 2, 3 ... in one transaction.
+    async fn sort_furni(self, cat: Catalogue, page: i64, sort: OfferSort) {
+        let Some((generation, session, database)) = self.session() else { return };
+        let caption = {
+            let s = self.lock();
+            let pages = if cat == Catalogue::Builders { s.bc_pages.clone().unwrap_or_default() } else { s.pages.to_vec() };
+            heading_name(&pages, page)
+        };
+        self.with(generation, |s| s.busy = true);
+        let result = async {
+            let mut offers = catalog_admin::load_offers(&session, &database, cat, page).await?;
+            offers.sort_by_key(|o| (o.order_number, o.id));
+            let ids: Vec<i64> = offers.iter().map(|o| o.id).collect();
+            let wanted: Vec<i64> = offers.iter().filter_map(first_furni).collect();
+            let furni = catalog_admin::furni_by_ids(&session, &database, &wanted).await?;
+            let find = |o: &Offer| first_furni(o).and_then(|id| furni.iter().find(|f| f.id == id));
+            let named = |o: &Offer| find(o).map(|f| f.public_name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| o.catalog_name.clone());
+            let class = |o: &Offer| find(o).map(|f| (f.item_name.clone(), f.kind.clone())).unwrap_or_default();
+            let order = sorted_offers(&offers, &ids, sort, named, class);
+            let numbered: Vec<(i64, i64)> = order.iter().enumerate().map(|(i, id)| (*id, i as i64 + 1)).collect();
+            if numbered.len() > 1 {
+                catalog_admin::set_offer_order(&session, &database, cat, &numbered).await?;
+            }
+            anyhow::Ok(numbered.len())
+        }
+        .await;
+        self.with(generation, |s| {
+            s.busy = false;
+            match result {
+                Ok(count) if count > 1 => {
+                    s.status = Status::ok(tf(
+                        "The {count} furni of {page} are sorted: {sort}. Publish to show it in the hotel; History can undo it.",
+                        &[("count", &count.to_string()), ("page", &caption), ("sort", &sort.describe())],
+                    ));
+                    s.unpublished = true;
+                }
+                Ok(_) => s.status = Status::ok(tf("{page} has fewer than two furni: nothing to sort.", &[("page", &caption)])),
+                Err(error) => s.status = Status::error(error.to_string()),
+            }
+        });
     }
 
     async fn load_featured(&self) {
@@ -655,6 +705,53 @@ impl Ctl {
         self.load_vouchers(None).await;
     }
 
+    /// Fixes what the health check found wrong with the club gifts, in one transaction with one history row (so
+    /// History undoes it), after asking; then checks again.
+    async fn fix_club_gifts(self) {
+        let Some((generation, session, database)) = self.session() else { return };
+        let fix = {
+            let s = self.lock();
+            let Some(offers) = s.all_offers.clone() else { return };
+            catalog_health::club_gift_fix(&catalog_health::Catalog { pages: s.pages.to_vec(), offers, ..Default::default() })
+        };
+        if fix.pages.is_empty() && fix.offers.is_empty() {
+            self.with(generation, |s| s.status = Status::error(t("There is nothing the fix can change: check again.").into()));
+            return;
+        }
+        let mut message = tf("{pages} club gift pages and {offers} club gifts change:", &[("pages", &fix.pages.len().to_string()), ("offers", &fix.offers.len().to_string())]);
+        message.push_str(&format!(
+            "\n- {}\n- {}\n- {}\n- {}",
+            t("a page the emulator does not use becomes visible, enabled and open to every rank (only when no club gift page is in use);"),
+            t("HC days that are not a number become 0, which the emulator reads already;"),
+            t("a gift of several furni, or of more than one, becomes its first furni, one of it;"),
+            t("a gift's price becomes 0."),
+        ));
+        if fix.left > 0 {
+            message.push_str("\n\n");
+            message.push_str(&tf("{count} problems stay: fix them in the Club gifts tab or the Catalogue explorer.", &[("count", &fix.left.to_string())]));
+        }
+        message.push_str("\n\n");
+        message.push_str(t("History can undo it. Publish afterwards to show it in the hotel."));
+        let options = vec![Choice::new(t("Fix them"), t("Write the changes in one go."), true).primary(), Choice::new(t("Cancel"), t("Leave it."), false)];
+        if !self.shared.dialogs.choose(t("Fix the club gifts"), t("Fix the club gifts"), &message, false, options).await {
+            return;
+        }
+        self.with(generation, |s| s.busy = true);
+        let summary = format!("Fixed the club gifts ({} pages, {} gifts)", fix.pages.len(), fix.offers.len());
+        let result = catalog_admin::update_rows(&session, &database, Catalogue::Normal, &fix.pages, &fix.offers, &summary).await;
+        self.with(generation, |s| {
+            s.busy = false;
+            match result {
+                Ok(_) => {
+                    s.unpublished = true;
+                    s.status = Status::ok(t("The club gifts are fixed. Publish to show it in the hotel.").into());
+                }
+                Err(error) => s.status = Status::error(error.to_string()),
+            }
+        });
+        self.load_checks().await;
+    }
+
     async fn load_checks(&self) {
         let Some((generation, session, database)) = self.session() else { return };
         self.with(generation, |s| s.busy = true);
@@ -684,7 +781,7 @@ impl Ctl {
             }
             match (offers, pages) {
                 (Ok(offers), Ok(pages)) => {
-                    s.pages = pages;
+                    s.pages = Arc::new(pages);
                     s.all_offers = Some(offers);
                     s.duplicates_ticked.clear();
                 }
@@ -828,7 +925,28 @@ impl Ctl {
                 }
             }
             match history {
-                Ok(history) => s.history = Some(history),
+                Ok(history) => {
+                    s.history = Some(history);
+                    s.changes_loading.clear();
+                }
+                Err(error) => s.status = Status::error(error.to_string()),
+            }
+        });
+    }
+
+    /// Reads the changes of one operation when it is opened: the list itself reads only how many there are.
+    async fn load_changes(&self, id: i64) {
+        let Some((generation, session, database)) = self.session() else { return };
+        let changes = catalog_journal::load_changes(&session, &database, id).await;
+        self.with(generation, |s| {
+            s.changes_loading.remove(&id);
+            match changes {
+                Ok(changes) => {
+                    if let Some(operation) = s.history.as_mut().and_then(Option::as_mut).and_then(|h| h.iter_mut().find(|o| o.id == id)) {
+                        operation.entries = changes;
+                        operation.loaded = true;
+                    }
+                }
                 Err(error) => s.status = Status::error(error.to_string()),
             }
         });
@@ -848,7 +966,19 @@ impl Ctl {
             let interactions = operation.as_ref().and_then(|o| s.interaction_records.get(&o.revision).cloned()).unwrap_or_default();
             (operation, interactions)
         };
-        let Some(operation) = operation else { return };
+        let Some(mut operation) = operation else { return };
+        if !operation.loaded {
+            match catalog_journal::load_changes(&session, &database, id).await {
+                Ok(changes) => {
+                    operation.entries = changes;
+                    operation.loaded = true;
+                }
+                Err(error) => {
+                    self.with(generation, |s| s.status = Status::error(error.to_string()));
+                    return;
+                }
+            }
+        }
         let plan = match catalog_merge::undo_plan(&session, &database, &operation, &interactions).await {
             Ok(catalog_merge::UndoPlan::Blocked(problem)) => {
                 self.with(generation, |s| s.status = Status::error(tf("Operation #{id} cannot be undone: {problem}", &[("id", &id.to_string()), ("problem", &problem)])));
@@ -1113,6 +1243,7 @@ enum Action {
     LoadLimited,
     LoadBcPages,
     SortPages { cat: Catalogue, parent: i64, sort: PageSort },
+    SortFurni { cat: Catalogue, page: i64, sort: OfferSort },
     ChangeLimited(i64, LimitedAction),
     LoadVouchers,
     VoucherUses(i64),
@@ -1120,9 +1251,13 @@ enum Action {
     DeleteVoucher,
     GenerateVouchers,
     LoadChecks,
+    /// Asks first, then fixes the club gift problems of the health check.
+    FixClubGifts,
     DeleteDuplicates,
     LoadBackups,
     LoadHistory,
+    /// Reads the changes of one operation of the history (opened).
+    LoadChanges(i64),
     ExportCatalogue,
     ImportCatalogue,
     ApplyImport,
@@ -1144,7 +1279,7 @@ fn frame(palette: &Palette) -> egui::Frame {
 }
 
 fn small(text: &str) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.to_string()).size(12.5)).corner_radius(8).min_size(egui::vec2(0.0, 28.0))
+    widgets::small_button(text)
 }
 
 impl View for CatalogManagerView {
@@ -1200,6 +1335,7 @@ impl View for CatalogManagerView {
                 Action::LoadLimited => ctl.spawn(|c| async move { c.load_limited().await }),
                 Action::LoadBcPages => ctl.spawn(|c| async move { c.load_bc_pages().await }),
                 Action::SortPages { cat, parent, sort } => ctl.spawn(move |c| c.sort_pages(cat, parent, sort)),
+                Action::SortFurni { cat, page, sort } => ctl.spawn(move |c| c.sort_furni(cat, page, sort)),
                 Action::ChangeLimited(offer_id, action) => ctl.spawn(move |c| c.change_limited(offer_id, action)),
                 Action::LoadVouchers => ctl.spawn(|c| async move { c.load_vouchers(None).await }),
                 Action::VoucherUses(id) => ctl.spawn(move |c| async move { c.load_voucher_uses(id).await }),
@@ -1207,9 +1343,11 @@ impl View for CatalogManagerView {
                 Action::DeleteVoucher => ctl.spawn(|c| c.delete_voucher()),
                 Action::GenerateVouchers => ctl.spawn(|c| c.generate_vouchers()),
                 Action::LoadChecks => ctl.spawn(|c| async move { c.load_checks().await }),
+                Action::FixClubGifts => ctl.spawn(|c| c.fix_club_gifts()),
                 Action::DeleteDuplicates => ctl.spawn(|c| c.delete_duplicates()),
                 Action::LoadBackups => ctl.spawn(|c| async move { c.load_backups().await }),
                 Action::LoadHistory => ctl.spawn(|c| async move { c.load_history().await }),
+                Action::LoadChanges(id) => ctl.spawn(move |c| async move { c.load_changes(id).await }),
                 Action::ExportCatalogue => ctl.spawn(|c| c.export_catalogue()),
                 Action::ImportCatalogue => ctl.spawn(|c| c.import_catalogue()),
                 Action::ApplyImport => ctl.spawn(|c| c.apply_import()),
@@ -1253,10 +1391,10 @@ fn header(ui: &mut egui::Ui, palette: &Palette, s: &mut State, shared: &Shared, 
             } else {
                 t("The emulator loads the catalogue again and tells the players online to refresh it.")
             };
-            if ui.add_enabled(ready, widgets::primary_button(publish)).on_hover_text(hint).clicked() {
+            if widgets::button(ui, ready, widgets::Look::Primary, publish).on_hover_text(hint).clicked() {
                 actions.push(Action::Publish);
             }
-            if ui.add_enabled(ready, small(t("Refresh"))).clicked() {
+            if widgets::button(ui, ready, widgets::Look::Small, t("Refresh")).clicked() {
                 actions.push(Action::Refresh);
             }
             if s.login_visible && ui.add(widgets::primary_button(t("Log in to MariaDB"))).clicked() {
@@ -1355,6 +1493,7 @@ fn body(ui: &mut egui::Ui, palette: &Palette, s: &mut State, images: &mut FrontI
             egui::ScrollArea::vertical().id_salt("catalog-page-order").auto_shrink([false, false]).show(ui, |ui| page_order(ui, palette, s, actions));
         });
         page_order_window(ui.ctx(), palette, s, actions);
+        furni_sort_window(ui.ctx(), palette, s, actions);
         return;
     }
     if s.tab == Tab::Limited {
@@ -1500,7 +1639,7 @@ fn sorted_groups(offers: &[Offer], mut groups: Vec<Vec<usize>>, sort: &Sort<Dupl
 /// A "Sort ..." button and, when the list is sorted, how; "As loaded" goes back to the order it came in.
 fn sort_bar<K: multi_sort::Field>(ui: &mut egui::Ui, palette: &Palette, sort: &mut Option<Sort<K>>, open: &mut Option<Sort<K>>, first: K, enabled: bool) {
     ui.horizontal_wrapped(|ui| {
-        if ui.add_enabled(enabled, small(t("Sort ..."))).on_hover_text(t("Sort this list on up to 3 keys (only how it is shown).")).clicked() {
+        if widgets::button(ui, enabled, widgets::Look::Small, t("Sort ...")).on_hover_text(t("Sort this list on up to 3 keys (only how it is shown).")).clicked() {
             *open = Some(sort.unwrap_or(Sort::of(&[(first, false)])));
         }
         if let Some(current) = sort {
@@ -1530,7 +1669,12 @@ fn heading_name(pages: &[Page], parent: i64) -> String {
 /// The headings of a catalogue: every page (and the top level, the tabs) with two or more pages under it, in tree
 /// order, with its depth and how many pages are under it.
 fn headings(pages: &[Page]) -> Vec<(i64, usize, usize)> {
-    let under = |parent: i64| pages.iter().filter(|p| p.parent_id == parent && p.id != parent).count();
+    // How many pages are under each page, counted once (not once per page: this runs every frame).
+    let mut counts: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();
+    for page in pages.iter().filter(|p| p.parent_id != p.id) {
+        *counts.entry(page.parent_id).or_default() += 1;
+    }
+    let under = |parent: i64| counts.get(&parent).copied().unwrap_or(0);
     let ids: std::collections::HashSet<i64> = pages.iter().map(|p| p.id).collect();
     let mut rows = Vec::new();
     // The tabs hang off a parent that is not a page (-1 in a usual hotel).
@@ -1569,7 +1713,7 @@ fn page_order(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut
             }
         }
         ui.add_space(12.0);
-        if ui.add_enabled(ready, small(t("Reload"))).clicked() {
+        if widgets::button(ui, ready, widgets::Look::Small, t("Reload")).clicked() {
             actions.push(if s.order_cat == Catalogue::Builders { Action::LoadBcPages } else { Action::Refresh });
         }
         ui.add_sized([260.0, FIELD_HEIGHT], egui::TextEdit::singleline(&mut s.order_search).hint_text(t("Search by name or page id")));
@@ -1597,7 +1741,7 @@ fn page_order(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut
         shown += 1;
         ui.horizontal(|ui| {
             ui.add_space(depth as f32 * 18.0);
-            if ui.add_enabled(ready, small(t("Sort ..."))).clicked() {
+            if widgets::button(ui, ready, widgets::Look::Small, t("Sort ...")).clicked() {
                 let sort = s.last_order.unwrap_or(PageSort::of(&[(PageKey::Caption, false)]));
                 s.order_form = Some((s.order_cat, id, sort));
             }
@@ -1612,6 +1756,53 @@ fn page_order(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut
     }
     if shown == 0 {
         widgets::muted(ui, palette, t("No page has two or more pages under it."), 12.5);
+    }
+
+    // The furni of one page: find it, then sort its offers.
+    ui.add_space(14.0);
+    ui.label(widgets::title_text(t("Furni on a page"), 15.0));
+    widgets::muted(ui, palette, t("Find a page, then Sort furni ... puts its offers in a new order on up to 3 keys (name, class name, price, currency, HC, limited ...)."), 12.5);
+    ui.add_space(4.0);
+    ui.add_sized([260.0, FIELD_HEIGHT], egui::TextEdit::singleline(&mut s.furni_page_search).hint_text(t("Search by name or page id")));
+    ui.add_space(4.0);
+    let query = s.furni_page_search.trim().to_lowercase();
+    if query.is_empty() {
+        widgets::muted(ui, palette, t("Type a page name or id to find the page."), 12.0);
+        return;
+    }
+    let found: Vec<&Page> = pages.iter().filter(|p| p.caption.to_lowercase().contains(&query) || p.caption_save.to_lowercase().contains(&query) || p.id.to_string() == query).take(FURNI_PAGES_SHOWN).collect();
+    if found.is_empty() {
+        widgets::muted(ui, palette, t("No page found."), 12.0);
+    }
+    for page in found {
+        ui.horizontal(|ui| {
+            if widgets::button(ui, ready, widgets::Look::Small, t("Sort furni ...")).clicked() {
+                let sort = opening_sort(s.last_furni_sort, &SortKey::of_page(s.order_cat, &page.layout));
+                s.furni_form = Some((s.order_cat, page.id, sort));
+            }
+            ui.label(RichText::new(&page.caption).size(13.0));
+            widgets::muted(ui, palette, &format!("#{} · {}", page.id, page.layout), 11.5);
+        });
+    }
+}
+
+/// The most pages the furni search lists at once.
+const FURNI_PAGES_SHOWN: usize = 40;
+
+/// The furni sort window of the Page order tab.
+fn furni_sort_window(ctx: &egui::Context, palette: &Palette, s: &mut State, actions: &mut Vec<Action>) {
+    let Some((cat, page, sort)) = s.furni_form.as_mut() else { return };
+    let (cat, page) = (*cat, *page);
+    let pages = if cat == Catalogue::Builders { s.bc_pages.as_deref().unwrap_or_default() } else { &s.pages };
+    let title = tf("Sort the furni of {page}", &[("page", &heading_name(pages, page))]);
+    match multi_sort::window(ctx, palette, "manager-furni", &title, t("Sort the furni"), &SortKey::of_page(cat, &page_layout(pages, page)), sort, s.busy) {
+        multi_sort::Outcome::Open => {}
+        multi_sort::Outcome::Close => s.furni_form = None,
+        multi_sort::Outcome::Apply(sort) => {
+            s.furni_form = None;
+            s.last_furni_sort = Some(sort);
+            actions.push(Action::SortFurni { cat, page, sort });
+        }
     }
 }
 
@@ -1639,7 +1830,7 @@ fn limited(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut Ve
     ui.add_space(6.0);
     let busy = s.busy;
     ui.horizontal(|ui| {
-        if ui.add_enabled(s.session.is_some() && !busy, small(t("Reload"))).clicked() {
+        if widgets::button(ui, s.session.is_some() && !busy, widgets::Look::Small, t("Reload")).clicked() {
             actions.push(Action::LoadLimited);
         }
         ui.add_sized([280.0, FIELD_HEIGHT], egui::TextEdit::singleline(&mut s.limited_search).hint_text(t("Search by name, page or offer id")));
@@ -1679,14 +1870,14 @@ fn limited(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut Ve
             let size = *size;
             ui.horizontal(|ui| {
                 let grow = LimitedAction::Grow(size);
-                if ui.add_enabled(!busy && catalog_admin::limited_problem(series, grow).is_none(), small(t("Grow"))).clicked() {
+                if widgets::button(ui, !busy && catalog_admin::limited_problem(series, grow).is_none(), widgets::Look::Small, t("Grow")).clicked() {
                     actions.push(Action::ChangeLimited(series.offer_id, grow));
                 }
                 if series.sold == 0 {
-                    if ui.add_enabled(!busy && series.stack > 0, small(t("No longer limited"))).clicked() {
+                    if widgets::button(ui, !busy && series.stack > 0, widgets::Look::Small, t("No longer limited")).clicked() {
                         actions.push(Action::ChangeLimited(series.offer_id, LimitedAction::End));
                     }
-                } else if ui.add_enabled(!busy, small(t("Remove with its sales"))).clicked() {
+                } else if widgets::button(ui, !busy, widgets::Look::Small, t("Remove with its sales")).clicked() {
                     actions.push(Action::ChangeLimited(series.offer_id, LimitedAction::RemoveWithSales));
                 }
             });
@@ -1702,10 +1893,10 @@ fn vouchers(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut V
     let busy = s.busy;
     let ready = s.session.is_some() && !busy;
     ui.horizontal(|ui| {
-        if ui.add_enabled(ready, small(t("Reload"))).clicked() {
+        if widgets::button(ui, ready, widgets::Look::Small, t("Reload")).clicked() {
             actions.push(Action::LoadVouchers);
         }
-        if ui.add_enabled(ready && s.vouchers.is_some(), small(t("New voucher"))).clicked() {
+        if widgets::button(ui, ready && s.vouchers.is_some(), widgets::Look::Small, t("New voucher")).clicked() {
             let draft = Voucher { credits: 100, amount: 1, limit: 1, ..Voucher::default() };
             s.voucher = Some(draft.clone());
             s.voucher_edit = Some(draft);
@@ -1806,10 +1997,10 @@ fn voucher_form(ui: &mut egui::Ui, palette: &Palette, s: &mut State, list: &[Vou
         });
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            if ui.add_enabled(changed && problem.is_none() && !busy, widgets::primary_button(t("Save voucher"))).clicked() {
+            if widgets::button(ui, changed && problem.is_none() && !busy, widgets::Look::Primary, t("Save voucher")).clicked() {
                 actions.push(Action::SaveVoucher);
             }
-            if ui.add_enabled(changed && !busy, small(t("Undo changes"))).clicked() {
+            if widgets::button(ui, changed && !busy, widgets::Look::Small, t("Undo changes")).clicked() {
                 if is_new {
                     s.voucher = None;
                     s.voucher_edit = None;
@@ -1817,7 +2008,7 @@ fn voucher_form(ui: &mut egui::Ui, palette: &Palette, s: &mut State, list: &[Vou
                     s.voucher_edit = s.voucher.clone();
                 }
             }
-            if !is_new && ui.add_enabled(!busy, small(t("Delete voucher"))).clicked() {
+            if !is_new && widgets::button(ui, !busy, widgets::Look::Small, t("Delete voucher")).clicked() {
                 actions.push(Action::DeleteVoucher);
             }
             if let Some(problem) = &problem {
@@ -1842,7 +2033,7 @@ fn voucher_form(ui: &mut egui::Ui, palette: &Palette, s: &mut State, list: &[Vou
             ui.add(egui::DragValue::new(&mut s.generate_count).range(1..=catalog_admin::MAX_GENERATED_VOUCHERS));
             let gives = s.voucher_edit.as_ref().map(|v| Voucher { code: "X".into(), id: -1, ..v.clone() });
             let can = gives.is_some_and(|v| catalog_admin::voucher_problem(&v, &[]).is_none());
-            if ui.add_enabled(can && !busy, small(t("Make codes"))).on_hover_text(t("Adds new vouchers with random codes, each giving what the form above shows.")).clicked() {
+            if widgets::button(ui, can && !busy, widgets::Look::Small, t("Make codes")).on_hover_text(t("Adds new vouchers with random codes, each giving what the form above shows.")).clicked() {
                 actions.push(Action::GenerateVouchers);
             }
         });
@@ -1866,7 +2057,7 @@ fn checks(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut Vec
     let busy = s.busy;
     ui.horizontal(|ui| {
         ui.label(widgets::title_text(t("Checks"), 17.0));
-        if ui.add_enabled(s.session.is_some() && !busy, small(t("Check again"))).clicked() {
+        if widgets::button(ui, s.session.is_some() && !busy, widgets::Look::Small, t("Check again")).clicked() {
             actions.push(Action::LoadChecks);
         }
     });
@@ -1883,6 +2074,14 @@ fn checks(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut Vec
         let title = tf("Sort {count} problems", &[("count", &count.to_string())]);
         sort_list_window(ui.ctx(), palette, "catalog-health", &title, &ProblemKey::ALL, &mut s.health_sort, &mut s.health_sort_open);
     }
+    let gift_problems = s.health.as_ref().map_or(0, |p| p.iter().filter(|p| p.kind.code().starts_with("MANAGER_CLUB_GIFT")).count());
+    if gift_problems > 0 {
+        let label = tf("Fix the club gifts ({count}) ...", &[("count", &gift_problems.to_string())]);
+        let hover = t("Makes the club gift page usable, the HC days a number, each gift one furni and free: in one go, which History can undo.");
+        if widgets::button(ui, s.session.is_some() && !busy, widgets::Look::Small, &label).on_hover_text(hover).clicked() {
+            actions.push(Action::FixClubGifts);
+        }
+    }
     health(ui, palette, s.health.as_deref().unwrap_or(&[]), s.health.is_some(), s.assets_read, s.health_sort.as_ref());
     ui.add_space(12.0);
     let page_groups = catalog_admin::duplicate_page_groups(&s.pages);
@@ -1894,7 +2093,7 @@ fn checks(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut Vec
             ui.label(RichText::new(&s.pages[group[0]].caption_save).size(12.5).monospace());
             let target = s.pages[group[0]].id;
             let ids: Vec<i64> = group.iter().map(|i| s.pages[*i].id).collect();
-            if ui.add_enabled(!busy, small(&tf("Merge into #{id}", &[("id", &target.to_string())]))).on_hover_text(t("Move the offers, sub-pages and front page tiles of the others to the first, then delete the others.")).clicked() {
+            if widgets::button(ui, !busy, widgets::Look::Small, &tf("Merge into #{id}", &[("id", &target.to_string())])).on_hover_text(t("Move the offers, sub-pages and front page tiles of the others to the first, then delete the others.")).clicked() {
                 actions.push(Action::MergePages(target, ids));
             }
             for index in group {
@@ -1921,10 +2120,10 @@ fn checks(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut Vec
     widgets::muted(ui, palette, t("Tick the copies to delete; offers with sold limited numbers are kept. Same furni with other extra data (a poster, a trophy text) is not counted."), 12.0);
     let ticked_count = offers.iter().filter(|o| s.duplicates_ticked.contains(&o.id)).count();
     ui.horizontal(|ui| {
-        if ui.add_enabled(!busy && ticked_count > 0, widgets::primary_button(&tf("Delete ticked ({count})", &[("count", &ticked_count.to_string())]))).clicked() {
+        if widgets::button(ui, !busy && ticked_count > 0, widgets::Look::Primary, &tf("Delete ticked ({count})", &[("count", &ticked_count.to_string())])).clicked() {
             actions.push(Action::DeleteDuplicates);
         }
-        if ui.add_enabled(!busy && !groups.is_empty(), small(t("Tick all but the first of each"))).clicked() {
+        if widgets::button(ui, !busy && !groups.is_empty(), widgets::Look::Small, t("Tick all but the first of each")).clicked() {
             s.duplicates_ticked = groups
                 .iter()
                 .flat_map(|g| g.iter().skip(1))
@@ -1933,7 +2132,7 @@ fn checks(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut Vec
                 .map(|o| o.id)
                 .collect();
         }
-        if ui.add_enabled(!busy && ticked_count > 0, small(t("Untick all"))).clicked() {
+        if widgets::button(ui, !busy && ticked_count > 0, widgets::Look::Small, t("Untick all")).clicked() {
             s.duplicates_ticked.clear();
         }
     });
@@ -1947,7 +2146,7 @@ fn checks(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut Vec
                 ui.horizontal(|ui| {
                     let mut ticked = s.duplicates_ticked.contains(&offer.id);
                     let can = catalog_admin::offer_delete_problem(offer).is_none();
-                    if ui.add_enabled(can && !busy, egui::Checkbox::without_text(&mut ticked)).changed() {
+                    if widgets::enabled_with(ui, can && !busy, &mut ticked, |ui, value| ui.add(egui::Checkbox::without_text(value))).changed() {
                         if ticked {
                             s.duplicates_ticked.insert(offer.id);
                         } else {
@@ -1978,7 +2177,7 @@ fn backups(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut Ve
     ui.add_space(14.0);
     ui.horizontal(|ui| {
         ui.label(widgets::title_text(t("Backups"), 17.0));
-        if ui.add_enabled(!busy, small(t("Reload"))).clicked() {
+        if widgets::button(ui, !busy, widgets::Look::Small, t("Reload")).clicked() {
             actions.push(Action::LoadBackups);
         }
     });
@@ -1991,7 +2190,7 @@ fn backups(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut Ve
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         ui.add_sized([240.0, FIELD_HEIGHT], egui::TextEdit::singleline(&mut s.backup_label).hint_text(t("Name (optional), e.g. before-summer-sale")).char_limit(40));
-        if ui.add_enabled(!busy, widgets::primary_button(t("Make backup"))).clicked() {
+        if widgets::button(ui, !busy, widgets::Look::Primary, t("Make backup")).clicked() {
             actions.push(Action::MakeBackup);
         }
     });
@@ -2014,10 +2213,10 @@ fn backups(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut Ve
             ui.label(RichText::new(catalog_admin::expiry_text(backup.made)).size(12.0));
             ui.label(RichText::new(format!("{:.1} KB", backup.bytes as f64 / 1024.0)).size(12.0));
             ui.horizontal(|ui| {
-                if ui.add_enabled(!busy, small(t("Roll back"))).clicked() {
+                if widgets::button(ui, !busy, widgets::Look::Small, t("Roll back")).clicked() {
                     actions.push(Action::RestoreBackup(backup.file.clone()));
                 }
-                if ui.add_enabled(!busy, small(t("Delete"))).clicked() {
+                if widgets::button(ui, !busy, widgets::Look::Small, t("Delete")).clicked() {
                     actions.push(Action::DeleteBackup(backup.file.clone()));
                 }
             });
@@ -2029,7 +2228,7 @@ fn backups(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut Ve
 /// The screenshot's front page (`AIO_SCREENSHOT_PAGE=catalogmanager`): four tiles, the second selected.
 fn sample(s: &mut State) {
     let page = |id: i64, caption: &str, save: &str, layout: &str| Page { id, parent_id: -1, caption: caption.into(), caption_save: save.into(), layout: layout.into(), icon_image: 1, visible: true, enabled: true, ..Page::default() };
-    s.pages = vec![page(1, "Front page", "frontpage", "frontpage4"), page(2, "Furni", "furni", "default_3x3"), page(3, "HC", "hc_membership", "vip_buy"), page(4, "Clothes", "clothes", "default_3x3")];
+    s.pages = Arc::new(vec![page(1, "Front page", "frontpage", "frontpage4"), page(2, "Furni", "furni", "default_3x3"), page(3, "HC", "hc_membership", "vip_buy"), page(4, "Clothes", "clothes", "default_3x3")]);
     let slot = |slot_id: i64, caption: &str, image: &str, page_name: &str, expire_timestamp: i64| {
         FeaturedRow::new(Featured { slot_id, caption: caption.into(), image: image.into(), kind: "page_name".into(), expire_timestamp, page_name: page_name.into(), ..Featured::default() })
     };
@@ -2053,12 +2252,23 @@ fn sample(s: &mut State) {
     s.subtitle = "The catalogue of hotel on example.org, through the SSH tunnel.".into();
     // AIO_SCREENSHOT_TAB=gifts: the Club gifts tab with three gifts, one changed and a search.
     let tab = std::env::var("AIO_SCREENSHOT_TAB").unwrap_or_default();
+    // The other tabs as they open (their data is not in the sample).
+    match tab.as_str() {
+        "limited" => s.tab = Tab::Limited,
+        "vouchers" => s.tab = Tab::Vouchers,
+        "pages" => s.tab = Tab::Pages,
+        "checks" => s.tab = Tab::Checks,
+        "history" => s.tab = Tab::History,
+        "backups" => s.tab = Tab::Backups,
+        "merge" => s.tab = Tab::Merge,
+        _ => {}
+    }
     // AIO_SCREENSHOT_TAB=bundles: a bundle with furni and an offer it follows.
     if tab == "bundles" {
         s.tab = Tab::Bundles;
         let bundle = Page { id: 300, parent_id: 2, caption: "Sunny Café".into(), caption_save: "bundle_sunny_cafe".into(), layout: "single_bundle".into(), visible: true, enabled: true, min_rank: 1, ..Page::default() };
-        s.pages.push(bundle.clone());
-        s.pages.push(Page { id: 301, parent_id: 2, caption: "Dragon Lair".into(), layout: "single_bundle".into(), enabled: true, ..Page::default() });
+        Arc::make_mut(&mut s.pages).push(bundle.clone());
+        Arc::make_mut(&mut s.pages).push(Page { id: 301, parent_id: 2, caption: "Dragon Lair".into(), layout: "single_bundle".into(), enabled: true, ..Page::default() });
         let furni = |id: i64, item: &str, name: &str| catalog_admin::Furni { id, item_name: item.into(), public_name: name.into(), kind: "s".into(), sprite_id: id };
         let offer = Offer { id: 9100, page_id: 300, catalog_name: "bundle_sunny_cafe".into(), item_ids: "@1234:2;230;5001:4".into(), cost_credits: 45, cost_points: 10, points_type: 5, amount: 1, ..Offer::default() };
         let texts = aio_remote::bundle_admin::PageTexts {
@@ -2105,7 +2315,7 @@ fn sample(s: &mut State) {
     }
     if tab == "gifts" || tab == "giftpicker" {
         s.tab = Tab::ClubGifts;
-        s.pages.push(Page { id: 212, parent_id: 3, caption: "Clubcadeaus".into(), caption_save: "club_gifts".into(), layout: "club_gift".into(), visible: true, enabled: true, min_rank: 1, ..Page::default() });
+        Arc::make_mut(&mut s.pages).push(Page { id: 212, parent_id: 3, caption: "Clubcadeaus".into(), caption_save: "club_gifts".into(), layout: "club_gift".into(), visible: true, enabled: true, min_rank: 1, ..Page::default() });
         let furni = |id: i64, item: &str, name: &str| catalog_admin::Furni { id, item_name: item.into(), public_name: name.into(), kind: "s".into(), sprite_id: id };
         let gift = |id: i64, f: catalog_admin::Furni, days: &str, order: i64| {
             let offer = Offer { id, page_id: 212, catalog_name: format!("club_gift_{}", f.item_name), item_ids: f.id.to_string(), amount: 1, order_number: order, club_only: true, extradata: days.into(), ..Offer::default() };
@@ -2152,6 +2362,10 @@ fn kind_title(kind: Kind) -> &'static str {
         Kind::PageUnreachable => t("Visible pages players never reach"),
         Kind::OfferBundleMissing => t("Offers whose furni has no bundle on the server"),
         Kind::OfferIconMissing => t("Offers whose furni has no icon on the server"),
+        Kind::ClubGiftPageIgnored => t("Club gift pages the emulator does not use"),
+        Kind::ClubGiftDaysInvalid => t("Club gifts whose HC days are not a number"),
+        Kind::ClubGiftNotOneFurni => t("Club gifts that are not one furni"),
+        Kind::ClubGiftPriced => t("Club gifts with a price"),
     }
 }
 
@@ -2179,6 +2393,13 @@ fn problem_text(problem: &catalog_health::Problem) -> String {
         Kind::PageUnreachable => tf("Page {page} above it is hidden.", &[("page", v)]),
         Kind::OfferBundleMissing => tf("The furniture folder has no {file}: the furni stays invisible in the client.", &[("file", v)]),
         Kind::OfferIconMissing => tf("The icons folder has no {file}: the offer shows an empty square.", &[("file", v)]),
+        Kind::ClubGiftPageIgnored => format!("{} {}", club_gifts::problem_text(v), t("The emulator only takes a club gift page that is visible, enabled and open to every rank.")),
+        Kind::ClubGiftDaysInvalid => tf("HC days \"{days}\" is not a whole number of 0 or more: the emulator reads 0, so members can take it at once.", &[("days", v)]),
+        Kind::ClubGiftNotOneFurni => tf("It holds {items}: a club gift is one furni, as the Club gifts tab makes them.", &[("items", v)]),
+        Kind::ClubGiftPriced => {
+            let (credits, points) = v.split_once('/').unwrap_or((v, "0"));
+            tf("It costs {credits} credits and {points} points, but members take a gift for free: set the price to 0.", &[("credits", credits), ("points", points)])
+        }
     }
 }
 
@@ -2190,10 +2411,14 @@ enum ProblemKey {
     Id,
     Name,
     Value,
+    /// The club gift page and its gifts first (or last).
+    ClubGift,
+    /// The HC days a club gift asks for.
+    GiftDays,
 }
 
 impl ProblemKey {
-    const ALL: [ProblemKey; 4] = [ProblemKey::Catalogue, ProblemKey::Id, ProblemKey::Name, ProblemKey::Value];
+    const ALL: [ProblemKey; 6] = [ProblemKey::Catalogue, ProblemKey::Id, ProblemKey::Name, ProblemKey::Value, ProblemKey::ClubGift, ProblemKey::GiftDays];
 
     fn compare(a: &&catalog_health::Problem, b: &&catalog_health::Problem, key: ProblemKey) -> std::cmp::Ordering {
         match key {
@@ -2201,6 +2426,8 @@ impl ProblemKey {
             ProblemKey::Id => a.id.cmp(&b.id),
             ProblemKey::Name => multi_sort::text(&a.name, &b.name),
             ProblemKey::Value => multi_sort::text(&a.value, &b.value),
+            ProblemKey::ClubGift => b.club_gift.cmp(&a.club_gift),
+            ProblemKey::GiftDays => a.gift_days.cmp(&b.gift_days),
         }
     }
 }
@@ -2212,6 +2439,8 @@ impl multi_sort::Field for ProblemKey {
             ProblemKey::Id => t("Page or offer id"),
             ProblemKey::Name => t("Name"),
             ProblemKey::Value => t("What is wrong (the value)"),
+            ProblemKey::ClubGift => t("Club gifts"),
+            ProblemKey::GiftDays => t("HC days needed"),
         }
     }
 
@@ -2220,6 +2449,8 @@ impl multi_sort::Field for ProblemKey {
             ProblemKey::Catalogue => [t("catalogue first"), t("Builders Club first")],
             ProblemKey::Id => multi_sort::numeric(),
             ProblemKey::Name | ProblemKey::Value => multi_sort::alphabetical(),
+            ProblemKey::ClubGift => [t("club gifts first"), t("club gifts last")],
+            ProblemKey::GiftDays => [t("fewest days first"), t("most days first")],
         }
     }
 }
@@ -2262,6 +2493,9 @@ fn health(ui: &mut egui::Ui, palette: &Palette, problems: &[catalog_health::Prob
                         if problem.cat == Catalogue::Builders {
                             ui.label(RichText::new("BC").size(11.0).strong().color(egui::Color32::from_rgb(226, 132, 10)));
                         }
+                        if problem.club_gift {
+                            ui.label(RichText::new(t("Club gift")).size(11.0).strong().color(palette.warning_text));
+                        }
                         let what = if kind.is_page() { t("Page") } else { t("Offer") };
                         ui.label(RichText::new(format!("{what} #{} {}", problem.id, problem.name)).size(12.5).strong());
                         ui.label(RichText::new(problem_text(problem)).size(12.5));
@@ -2279,7 +2513,7 @@ fn history(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut Ve
     let busy = s.busy;
     ui.horizontal(|ui| {
         ui.label(widgets::title_text(t("History"), 17.0));
-        if ui.add_enabled(s.session.is_some() && !busy, small(t("Reload"))).clicked() {
+        if widgets::button(ui, s.session.is_some() && !busy, widgets::Look::Small, t("Reload")).clicked() {
             actions.push(Action::LoadHistory);
         }
     });
@@ -2308,6 +2542,8 @@ fn history(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut Ve
         ui.add_space(4.0);
     }
     let blocked = s.records_error.is_some();
+    // The operations opened whose changes are not read yet.
+    let mut opened = Vec::new();
     for operation in history {
         let interactions = s.interaction_records.get(&operation.revision).map(Vec::len).unwrap_or(0);
         widgets::card_frame(palette).inner_margin(8).corner_radius(8).show(ui, |ui| {
@@ -2316,7 +2552,7 @@ fn history(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut Ve
                 ui.label(RichText::new(format!("#{}", operation.revision)).size(12.5).monospace().color(palette.muted));
                 ui.label(RichText::new(&operation.summary).size(13.0).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add_enabled(!busy && !blocked && (!operation.entries.is_empty() || interactions > 0), small(t("Undo ..."))).clicked() {
+                    if widgets::button(ui, !busy && !blocked && (operation.count > 0 || interactions > 0), widgets::Look::Small, t("Undo ...")).clicked() {
                         actions.push(Action::UndoOperation(operation.id));
                     }
                 });
@@ -2326,9 +2562,14 @@ fn history(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut Ve
             if interactions > 0 {
                 ui.label(RichText::new(tf("and the interaction of {count} furni (undone with it here)", &[("count", &interactions.to_string())])).size(11.5).color(palette.muted));
             }
-            egui::CollapsingHeader::new(RichText::new(tf("{count} pages and offers", &[("count", &operation.entries.len().to_string())])).size(12.0))
+            egui::CollapsingHeader::new(RichText::new(tf("{count} pages and offers", &[("count", &operation.count.to_string())])).size(12.0))
                 .id_salt(("catalog-history-op", operation.id))
                 .show(ui, |ui| {
+                    if !operation.loaded {
+                        opened.push(operation.id);
+                        widgets::muted(ui, palette, t("Loading ..."), 11.5);
+                        return;
+                    }
                     for change in operation.entries.iter().take(100) {
                         ui.horizontal_wrapped(|ui| {
                             if change.entity.builders {
@@ -2349,6 +2590,11 @@ fn history(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut Ve
         });
         ui.add_space(4.0);
     }
+    for id in opened {
+        if s.changes_loading.insert(id) {
+            actions.push(Action::LoadChanges(id));
+        }
+    }
 }
 
 /// Export and import of the whole catalogue as one SQL file, in the format of Octane's Catalog Studio.
@@ -2357,10 +2603,10 @@ fn transfer(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut V
     let ready = s.session.is_some() && !busy;
     ui.horizontal(|ui| {
         ui.label(widgets::title_text(t("Export and import"), 17.0));
-        if ui.add_enabled(ready, small(t("Export to a file ..."))).clicked() {
+        if widgets::button(ui, ready, widgets::Look::Small, t("Export to a file ...")).clicked() {
             actions.push(Action::ExportCatalogue);
         }
-        if ui.add_enabled(ready, small(t("Import a file ..."))).clicked() {
+        if widgets::button(ui, ready, widgets::Look::Small, t("Import a file ...")).clicked() {
             actions.push(Action::ImportCatalogue);
         }
     });
@@ -2405,10 +2651,10 @@ fn transfer(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut V
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 let label = tf("Apply {count} changes", &[("count", &preview.changes.len().to_string())]);
-                if ui.add_enabled(!busy && !preview.changes.is_empty(), widgets::primary_button(&label)).clicked() {
+                if widgets::button(ui, !busy && !preview.changes.is_empty(), widgets::Look::Primary, &label).clicked() {
                     actions.push(Action::ApplyImport);
                 }
-                if ui.add_enabled(!busy, small(t("Cancel"))).clicked() {
+                if widgets::button(ui, !busy, widgets::Look::Small, t("Cancel")).clicked() {
                     cancel = true;
                 }
                 if preview.changes.is_empty() {
@@ -2441,11 +2687,37 @@ mod tests {
 
     #[test]
     fn health_problems_sort_inside_their_kind() {
-        let problem = |cat: Catalogue, id: i64, value: &str| catalog_health::Problem { kind: Kind::OfferIconMissing, cat, id, name: String::new(), value: value.into() };
+        let problem = |cat: Catalogue, id: i64, value: &str| catalog_health::Problem { kind: Kind::OfferIconMissing, cat, id, name: String::new(), value: value.into(), club_gift: false, gift_days: 0 };
         let list = [problem(Catalogue::Builders, 1, "b"), problem(Catalogue::Normal, 9, "b"), problem(Catalogue::Normal, 4, "a")];
         let mut shown: Vec<&catalog_health::Problem> = list.iter().collect();
         Sort::of(&[(ProblemKey::Catalogue, false), (ProblemKey::Value, true), (ProblemKey::Id, false)]).apply(&mut shown, ProblemKey::compare);
         assert_eq!(shown.iter().map(|p| p.id).collect::<Vec<_>>(), [9, 4, 1]);
+    }
+
+    #[test]
+    fn health_problems_put_the_club_gifts_together_by_their_days() {
+        let problem = |id: i64, club_gift: bool, gift_days: i64| catalog_health::Problem { kind: Kind::OfferIconMissing, cat: Catalogue::Normal, id, name: String::new(), value: String::new(), club_gift, gift_days };
+        let list = [problem(1, false, 0), problem(2, true, 62), problem(3, true, 31), problem(4, false, 0), problem(5, true, 0)];
+        let mut shown: Vec<&catalog_health::Problem> = list.iter().collect();
+        Sort::of(&[(ProblemKey::ClubGift, false), (ProblemKey::GiftDays, false), (ProblemKey::Id, false)]).apply(&mut shown, ProblemKey::compare);
+        assert_eq!(shown.iter().map(|p| p.id).collect::<Vec<_>>(), [5, 3, 2, 1, 4]);
+        Sort::of(&[(ProblemKey::ClubGift, true), (ProblemKey::GiftDays, true)]).apply(&mut shown, ProblemKey::compare);
+        assert_eq!(shown.iter().map(|p| p.id).collect::<Vec<_>>(), [1, 4, 2, 3, 5]);
+    }
+
+    #[test]
+    fn the_club_gift_problems_read_as_words() {
+        for (kind, value, words) in [
+            (Kind::ClubGiftPageIgnored, "hidden", "visible, enabled"),
+            (Kind::ClubGiftDaysInvalid, "a month", "a month"),
+            (Kind::ClubGiftNotOneFurni, "5;6", "5;6"),
+            (Kind::ClubGiftPriced, "25/3", "25 credits and 3 points"),
+        ] {
+            let problem = catalog_health::Problem { kind, cat: Catalogue::Normal, id: 1, name: String::new(), value: value.into(), club_gift: true, gift_days: 0 };
+            let text = problem_text(&problem);
+            assert!(text.contains(words), "{kind:?}: {text}");
+            assert!(!kind_title(kind).is_empty());
+        }
     }
 
     #[test]
@@ -2468,7 +2740,7 @@ mod tests {
     #[test]
     fn every_manager_problem_reads_as_words() {
         for kind in [Kind::OfferBundleMissing, Kind::OfferIconMissing] {
-            let problem = catalog_health::Problem { kind, cat: Catalogue::Normal, id: 1, name: "offer".into(), value: "chair.hab".into() };
+            let problem = catalog_health::Problem { kind, cat: Catalogue::Normal, id: 1, name: "offer".into(), value: "chair.hab".into(), club_gift: false, gift_days: 0 };
             let text = problem_text(&problem);
             assert!(text.contains("chair.hab"), "{kind:?}: {text}");
             assert!(!kind_title(kind).is_empty(), "{kind:?} has no title");

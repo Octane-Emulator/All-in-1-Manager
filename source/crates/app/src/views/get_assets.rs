@@ -335,7 +335,8 @@ impl GetAssetsView {
             let log_state = state.clone();
             let log = move |line: &str| {
                 log_state.lock().log.push(line);
-                ctx.request_repaint();
+                // Lines that come together are drawn together (see gui::step::LOG_REDRAW).
+                ctx.request_repaint_after(crate::gui::step::LOG_REDRAW);
             };
             let from = if retro_run { retro::folder_url(&retro_urls.furnidata) } else { hotel.domain.to_string() };
             log(&format!("> {from} → {}", habbo_assets::gamedata_folder(&root).display()));
@@ -568,11 +569,11 @@ impl GetAssetsView {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 let changed = self.retro_changed();
-                if ui.add_enabled(!running && changed, widgets::primary_button(t("Save"))).clicked() {
+                if widgets::button(ui, !running && changed, widgets::Look::Primary, t("Save")).clicked() {
                     self.save_retro();
                 }
                 if self.current.is_some()
-                    && ui.add_enabled(!running, widgets::secondary_button(t("Delete profile"))).on_hover_text(t("Removes the profile; its downloaded folder stays.")).clicked()
+                    && widgets::button(ui, !running, widgets::Look::Secondary, t("Delete profile")).on_hover_text(t("Removes the profile; its downloaded folder stays.")).clicked()
                 {
                     self.delete_profile();
                 }
@@ -647,7 +648,7 @@ impl GetAssetsView {
                     .filter(|(on, _)| *on)
                     .map(|(_, job)| *job)
                     .collect();
-                if ui.add_enabled(!running && !jobs.is_empty(), widgets::primary_button(t("Download"))).clicked() {
+                if widgets::button(ui, !running && !jobs.is_empty(), widgets::Look::Primary, t("Download")).clicked() {
                     // What is downloaded from is kept too.
                     if self.retro_changed() {
                         self.save_retro();
@@ -660,8 +661,7 @@ impl GetAssetsView {
                 if ui.add(widgets::secondary_button(t("Open the folder"))).clicked() {
                     open_folder(&custom);
                 }
-                if ui
-                    .add_enabled(!running, widgets::secondary_button(t("Convert the kept .swf files")))
+                if widgets::button(ui, !running, widgets::Look::Secondary, t("Convert the kept .swf files"))
                     .on_hover_text(t("Converts the .swf files in source/ to .hab, without downloading them again."))
                     .clicked()
                 {
@@ -730,10 +730,10 @@ impl View for GetAssetsView {
                     if ui.add(widgets::secondary_button(t("Open the folder"))).clicked() {
                         open_folder(&habbo_assets::gamedata_folder(&folder));
                     }
-                    if ui.add_enabled(!running, widgets::secondary_button(t("Choose another folder ..."))).clicked() {
+                    if widgets::button(ui, !running, widgets::Look::Secondary, t("Choose another folder ...")).clicked() {
                         self.pick_folder(shared);
                     }
-                    if self.custom_folder && ui.add_enabled(!running, widgets::secondary_button(t("Back to the default folder"))).clicked() {
+                    if self.custom_folder && widgets::button(ui, !running, widgets::Look::Secondary, t("Back to the default folder")).clicked() {
                         self.set_folder(None);
                     }
                 });
@@ -745,10 +745,10 @@ impl View for GetAssetsView {
                 ui.horizontal(|ui| {
                     ui.label(widgets::title_text(t("What to download"), 15.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add_enabled(!running, egui::Button::new(t("None")).small()).clicked() {
+                        if widgets::enabled(ui, !running, egui::Button::new(t("None")).small()).clicked() {
                             self.selected.clear();
                         }
-                        if ui.add_enabled(!running, egui::Button::new(t("All")).small()).clicked() {
+                        if widgets::enabled(ui, !running, egui::Button::new(t("All")).small()).clicked() {
                             self.selected = Asset::ALL.iter().copied().collect();
                         }
                     });
@@ -822,14 +822,13 @@ impl View for GetAssetsView {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     let count = self.selected.len();
-                    if ui
-                        .add_enabled(!running && count > 0, widgets::primary_button(&tf("Download the selected ({count})", &[("count", &count.to_string())])))
+                    if widgets::button(ui, !running && count > 0, widgets::Look::Primary, &tf("Download the selected ({count})", &[("count", &count.to_string())]))
                         .clicked()
                     {
                         start = Some(Asset::ALL.iter().copied().filter(|a| self.selected.contains(a)).map(Job::Habbo).collect());
                     }
                     let all_tip = t("Everything but the effect icons, which are added when a source for them is set above.");
-                    if ui.add_enabled(!running, widgets::secondary_button(t("Download all"))).on_hover_text(all_tip).clicked() {
+                    if widgets::button(ui, !running, widgets::Look::Secondary, t("Download all")).on_hover_text(all_tip).clicked() {
                         let with_icons = !self.icon_source.trim().is_empty();
                         start = Some(Asset::ALL.iter().copied().filter(|a| a.in_download_all() || with_icons).map(Job::Habbo).collect());
                     }

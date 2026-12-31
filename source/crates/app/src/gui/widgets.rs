@@ -64,6 +64,119 @@ pub fn primary_button(text: &str) -> egui::Button<'static> {
     }
 }
 
+/// The look of a [`button`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Look {
+    /// [`primary_button`]: the main action.
+    Primary,
+    /// [`secondary_button`].
+    Secondary,
+    /// A small button of a toolbar (12.5 points, 28 high).
+    Small,
+    /// [`primary_button`] 28 high, for a toolbar.
+    SmallPrimary,
+}
+
+/// A button that can be off. egui draws a widget that is off faded halfway to the background, which left a green
+/// Publish white on pale green and the small ones grey on grey; off, this one keeps the theme's button face with its
+/// text dimmed, so it still reads, and does nothing when clicked. Its hover text shows either way.
+pub fn button(ui: &mut egui::Ui, enabled: bool, look: Look, text: &str) -> egui::Response {
+    if enabled {
+        return ui.add(match look {
+            Look::Primary => primary_button(text),
+            Look::Secondary => secondary_button(text),
+            Look::Small => small_button(text),
+            Look::SmallPrimary => primary_button(text).min_size(egui::vec2(0.0, 28.0)),
+        });
+    }
+    let visuals = ui.visuals();
+    let face = visuals.widgets.inactive.weak_bg_fill;
+    let ink = visuals.text_color().lerp_to_gamma(face, 0.45);
+    let edge = visuals.widgets.inactive.bg_stroke;
+    let edge = egui::Stroke::new(edge.width, edge.color.lerp_to_gamma(face, 0.5));
+    let radius = if theme::hotel() { 6 } else { 8 };
+    let (label, height) = match look {
+        Look::Primary | Look::Secondary => (RichText::new(text.to_string()).strong().color(ink), 34.0),
+        Look::SmallPrimary => (RichText::new(text.to_string()).strong().color(ink), 28.0),
+        Look::Small => (RichText::new(text.to_string()).size(12.5).color(ink), 28.0),
+    };
+    let radius = if look == Look::Small { 8 } else { radius };
+    let mut response = ui.add(egui::Button::new(label).fill(face).stroke(edge).corner_radius(radius).min_size(egui::vec2(0.0, height)).sense(egui::Sense::hover()));
+    switched_off(&mut response);
+    response
+}
+
+/// Any widget that can be off ([`button`] for the usual buttons): off, it is drawn with the theme's colours and its
+/// text dimmed instead of egui's fade halfway to the background, and does nothing. For a widget that changes a
+/// value, use [`enabled_with`].
+pub fn enabled(ui: &mut egui::Ui, enabled: bool, widget: impl egui::Widget) -> egui::Response {
+    if enabled {
+        return ui.add(widget);
+    }
+    ui.scope(|ui| {
+        dim(ui);
+        let mut response = ui.add(widget);
+        switched_off(&mut response);
+        response
+    })
+    .inner
+}
+
+/// [`enabled`] for a widget that changes a value (a checkbox, a number): off, it is shown with a copy, so nothing
+/// it does reaches the value.
+pub fn enabled_with<T: Copy>(ui: &mut egui::Ui, on: bool, value: &mut T, add: impl FnOnce(&mut egui::Ui, &mut T) -> egui::Response) -> egui::Response {
+    if on {
+        return add(ui, value);
+    }
+    let mut copy = *value;
+    ui.scope(|ui| {
+        dim(ui);
+        let mut response = add(ui, &mut copy);
+        switched_off(&mut response);
+        response
+    })
+    .inner
+}
+
+/// The look of a widget that is off: the theme's faces without hover or press, the text and marks dimmed.
+fn dim(ui: &mut egui::Ui) {
+    let visuals = ui.visuals_mut();
+    let face = visuals.widgets.inactive.weak_bg_fill;
+    let ink = visuals.text_color().lerp_to_gamma(face, 0.45);
+    let mut look = visuals.widgets.inactive;
+    look.fg_stroke.color = ink;
+    look.bg_stroke.color = look.bg_stroke.color.lerp_to_gamma(face, 0.5);
+    visuals.widgets.inactive = look;
+    visuals.widgets.hovered = look;
+    visuals.widgets.active = look;
+    visuals.override_text_color = Some(ink);
+}
+
+/// A widget that is off answers as egui's own do: not enabled (so `on_disabled_hover_text` shows), never clicked,
+/// dragged or changed, and without the keyboard.
+fn switched_off(response: &mut egui::Response) {
+    use egui::response::Flags;
+    response.flags.remove(
+        Flags::ENABLED
+            | Flags::CLICKED
+            | Flags::FAKE_PRIMARY_CLICKED
+            | Flags::LONG_TOUCHED
+            | Flags::DRAG_STARTED
+            | Flags::DRAGGED
+            | Flags::DRAG_STOPPED
+            | Flags::IS_POINTER_BUTTON_DOWN_ON
+            | Flags::CHANGED,
+    );
+    if response.has_focus() {
+        response.surrender_focus();
+    }
+}
+
+/// The small button of a toolbar, on.
+pub fn small_button(text: &str) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(text.to_string()).size(12.5)).corner_radius(8).min_size(egui::vec2(0.0, 28.0))
+}
+
 /// Any other action: the tinted button face of the theme, with bold text.
 pub fn secondary_button(text: &str) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text.to_string()).strong()).corner_radius(if theme::hotel() { 6 } else { 8 }).min_size(egui::vec2(0.0, 34.0))

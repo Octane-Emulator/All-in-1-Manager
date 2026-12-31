@@ -93,17 +93,17 @@ struct State {
     dashboard: Option<hk::Dashboard>,
     /// The numbers came from the emulator (live) rather than the database.
     dashboard_live: bool,
-    online: Option<Vec<hk::OnlinePlayer>>,
-    rooms: Option<Vec<hk::Room>>,
+    online: Option<Arc<Vec<hk::OnlinePlayer>>>,
+    rooms: Option<Arc<Vec<hk::Room>>>,
     room: Option<hk::Room>,
     categories: Vec<(i64, String)>,
     maintenance: Option<hk::MaintenanceState>,
     lockdown: Option<bool>,
-    words: Option<Vec<hk::Word>>,
+    words: Option<Arc<Vec<hk::Word>>>,
     permissions: Option<hk::Permissions>,
-    bans: Option<Vec<hk::Ban>>,
-    tickets: Option<Vec<hk::Ticket>>,
-    sounds: Option<Vec<hk::Sound>>,
+    bans: Option<Arc<Vec<hk::Ban>>>,
+    tickets: Option<Arc<Vec<hk::Ticket>>>,
+    sounds: Option<Arc<Vec<hk::Sound>>>,
     /// The HC payday as edited and as saved, and the latest paydays.
     payday: Option<PaydaySettings>,
     payday_saved: Option<PaydaySettings>,
@@ -369,7 +369,7 @@ impl Ctl {
                 }
             }
             Tab::Online => hk::online(&session, &database).await.map(|list| {
-                self.with(generation, |s| s.online = Some(list));
+                self.with(generation, |s| s.online = Some(Arc::new(list)));
             }).map_err(|e| e.to_string()),
             Tab::Rooms => {
                 if self.lock().categories.is_empty() {
@@ -379,7 +379,7 @@ impl Ctl {
                 }
                 let search = self.lock().inputs.room_search.clone();
                 hk::rooms(&session, &database, &search).await.map(|list| {
-                    self.with(generation, |s| s.rooms = Some(list));
+                    self.with(generation, |s| s.rooms = Some(Arc::new(list)));
                 }).map_err(|e| e.to_string())
             }
             Tab::Hotel => {
@@ -392,21 +392,21 @@ impl Ctl {
                 Ok(())
             }
             Tab::WordFilter => hk::word_filter(&session, &database).await.map(|list| {
-                self.with(generation, |s| s.words = Some(list));
+                self.with(generation, |s| s.words = Some(Arc::new(list)));
             }).map_err(|e| e.to_string()),
             Tab::Permissions => hk::permissions(&session, &database).await.map(|grid| {
                 self.with(generation, |s| s.permissions = Some(grid));
             }).map_err(|e| e.to_string()),
             Tab::Bans => hk::bans(&session, &database).await.map(|list| {
-                self.with(generation, |s| s.bans = Some(list));
+                self.with(generation, |s| s.bans = Some(Arc::new(list)));
             }).map_err(|e| e.to_string()),
             Tab::Support => {
                 let list = self.query(generation, Hk::Tickets).await.map(|m| hk::parse_tickets(&m));
-                self.with(generation, |s| s.tickets = Some(list.unwrap_or_default()));
+                self.with(generation, |s| s.tickets = Some(Arc::new(list.unwrap_or_default())));
                 Ok(())
             }
             Tab::Soundboard => hk::sounds(&session, &database).await.map(|list| {
-                self.with(generation, |s| s.sounds = Some(list));
+                self.with(generation, |s| s.sounds = Some(Arc::new(list)));
             }).map_err(|e| e.to_string()),
             Tab::Club => {
                 let settings = club_admin::load_payday(&session, &database).await;
@@ -561,7 +561,7 @@ impl Ctl {
 
     async fn move_sound(self, index: usize, up: bool) {
         let Some((generation, session, database)) = self.session() else { return };
-        let mut ids: Vec<i64> = self.lock().sounds.iter().flatten().map(|s| s.id).collect();
+        let mut ids: Vec<i64> = self.lock().sounds.iter().flat_map(|l| l.iter()).map(|s| s.id).collect();
         let other = if up { index.checked_sub(1) } else { Some(index + 1).filter(|i| *i < ids.len()) };
         let Some(other) = other else { return };
         ids.swap(index, other);
@@ -703,7 +703,7 @@ fn header(ui: &mut egui::Ui, palette: &Palette, s: &mut State, shared: &Shared, 
             if ui.add(widgets::secondary_button(t("Players →"))).on_hover_text(t("A player's account, wallet, sanctions, notes and actions are on the Players page.")).clicked() {
                 shared.request(Request::Go(AppPage::Players));
             }
-            if ui.add_enabled(s.session.is_some() && !s.busy, small(t("Refresh"))).clicked() {
+            if widgets::button(ui, s.session.is_some() && !s.busy, widgets::Look::Small, t("Refresh")).clicked() {
                 actions.push(Action::Load(s.tab));
             }
             if s.login_visible && ui.add(widgets::primary_button(t("Log in to MariaDB"))).clicked() {
@@ -911,10 +911,10 @@ fn club(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut Vec<A
     let problem = p.problem();
     let changed = saved.as_ref() != Some(&*p);
     ui.horizontal(|ui| {
-        if ui.add_enabled(!busy && changed && problem.is_none(), widgets::primary_button(t("Save"))).on_hover_text(t("Saves it and has the emulator use it straight away.")).clicked() {
+        if widgets::button(ui, !busy && changed && problem.is_none(), widgets::Look::Primary, t("Save")).on_hover_text(t("Saves it and has the emulator use it straight away.")).clicked() {
             actions.push(Action::SavePayday);
         }
-        if changed && ui.add_enabled(!busy, small(t("Undo the changes"))).clicked() {
+        if changed && widgets::button(ui, !busy, widgets::Look::Small, t("Undo the changes")).clicked() {
             s.payday = saved.clone();
         }
     });
@@ -1066,7 +1066,7 @@ fn online(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut Vec
 fn rooms(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut Vec<Action>) {
     ui.horizontal(|ui| {
         let enter = field(ui, &mut s.inputs.room_search, t("Room id, name or owner"), 280.0);
-        if (ui.add_enabled(!s.busy, small(t("Search"))).clicked() || enter) && !s.busy {
+        if (widgets::button(ui, !s.busy, widgets::Look::Small, t("Search")).clicked() || enter) && !s.busy {
             actions.push(Action::SearchRooms);
         }
     });
@@ -1114,28 +1114,28 @@ fn room_card(ui: &mut egui::Ui, palette: &Palette, s: &mut State, room: &hk::Roo
         // The actions on the room as it is.
         ui.horizontal_wrapped(|ui| {
             let locked = room.state != "open";
-            if ui.add_enabled(!busy && locked, small(t("Open the room"))).clicked() {
+            if widgets::button(ui, !busy && locked, widgets::Look::Small, t("Open the room")).clicked() {
                 send(actions, Hk::OpenRoom { room: id }, t("Open the room?"), tf("{room} opens: everyone can enter again.", &[("room", &room.name)]), After::Room(id));
             }
-            if ui.add_enabled(!busy && !locked, small(t("Close the room"))).clicked() {
+            if widgets::button(ui, !busy && !locked, widgets::Look::Small, t("Close the room")).clicked() {
                 send(actions, Hk::CloseRoom { room: id }, t("Close the room?"), tf("{room} is locked: only the owner and staff can enter.", &[("room", &room.name)]), After::Room(id));
             }
-            if ui.add_enabled(!busy, small(t("Kick everyone"))).clicked() {
+            if widgets::button(ui, !busy, widgets::Look::Small, t("Kick everyone")).clicked() {
                 send(actions, Hk::KickAll { room: id }, t("Kick everyone out?"), tf("Everyone in {room} (staff with the right to stay excepted) is sent to the hotel view.", &[("room", &room.name)]), After::Room(id));
             }
-            if ui.add_enabled(!busy, small(t("Mute the room"))).clicked() {
+            if widgets::button(ui, !busy, widgets::Look::Small, t("Mute the room")).clicked() {
                 send(actions, Hk::MuteRoom { room: id, on: true }, t("Mute the room?"), tf("Nobody but staff can chat in {room} until you unmute it.", &[("room", &room.name)]), After::Nothing);
             }
-            if ui.add_enabled(!busy, small(t("Unmute"))).clicked() {
+            if widgets::button(ui, !busy, widgets::Look::Small, t("Unmute")).clicked() {
                 send(actions, Hk::MuteRoom { room: id, on: false }, t("Unmute the room?"), tf("Everyone can chat in {room} again.", &[("room", &room.name)]), After::Nothing);
             }
         });
         ui.horizontal(|ui| {
             field(ui, &mut s.inputs.room_owner, t("New owner (name or id)"), 200.0);
-            if ui.add_enabled(!busy && !s.inputs.room_owner.trim().is_empty(), small(t("Transfer"))).clicked() {
+            if widgets::button(ui, !busy && !s.inputs.room_owner.trim().is_empty(), widgets::Look::Small, t("Transfer")).clicked() {
                 actions.push(Action::TransferRoom(id));
             }
-            if ui.add_enabled(!busy, small(t("Delete the room ..."))).clicked() {
+            if widgets::button(ui, !busy, widgets::Look::Small, t("Delete the room ...")).clicked() {
                 send(actions, Hk::DeleteRoom { room: id }, t("Delete the room?"), tf("{room} is deleted for good: everyone in it is sent out and the furni goes back to the owner's inventory, as the emulator deletes rooms. This cannot be undone.", &[("room", &room.name)]), After::Rooms);
             }
         });
@@ -1178,7 +1178,7 @@ fn room_card(ui: &mut egui::Ui, palette: &Palette, s: &mut State, room: &hk::Roo
         settings.tags = s.inputs.tags.iter().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect();
         let changed = settings != room.settings();
         ui.horizontal(|ui| {
-            if ui.add_enabled(!busy && changed, widgets::primary_button(t("Save settings"))).clicked() {
+            if widgets::button(ui, !busy && changed, widgets::Look::Primary, t("Save settings")).clicked() {
                 send(actions, Hk::RoomSettings { room: id, settings: settings.clone() }, t("Save the room's settings?"), tf("{room} gets the new settings at once; players in it see them.", &[("room", &room.name)]), After::Room(id));
             }
             if let Some(problem) = (Hk::RoomSettings { room: id, settings }).problem() {
@@ -1220,7 +1220,7 @@ fn hotel(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut Vec<
         3 => Recipient::Room(s.inputs.alert_target.trim().parse().unwrap_or(0)),
         _ => Recipient::Hotel,
     };
-    if ui.add_enabled(!busy && !s.inputs.alert.trim().is_empty(), small(t("Send the alert"))).clicked() {
+    if widgets::button(ui, !busy && !s.inputs.alert.trim().is_empty(), widgets::Look::Small, t("Send the alert")).clicked() {
         let message = tf("{to} get this alert:\n\n{text}", &[("to", scopes[s.inputs.alert_scope]), ("text", s.inputs.alert.trim())]);
         send(actions, Hk::Alert { message: s.inputs.alert.clone(), to }, t("Send the alert?"), message, After::Nothing);
     }
@@ -1245,14 +1245,14 @@ fn hotel(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut Vec<
     });
     ui.horizontal(|ui| {
         let minutes = s.inputs.maintenance_minutes;
-        if ui.add_enabled(!busy, widgets::primary_button(t("Start maintenance"))).clicked() {
+        if widgets::button(ui, !busy, widgets::Look::Primary, t("Start maintenance")).clicked() {
             let message = if minutes == 0 { t("Everyone below the maintenance rank is disconnected now.").to_string() } else { tf("Everyone online is told the hotel closes in {minutes} minutes; then everyone below the maintenance rank is disconnected.", &[("minutes", &minutes.to_string())]) };
             send(actions, Hk::Maintenance { mode: "start", message: s.inputs.maintenance_message.clone(), minutes }, t("Start maintenance?"), message, After::Maintenance);
         }
-        if ui.add_enabled(!busy, small(t("Stop the countdown"))).clicked() {
+        if widgets::button(ui, !busy, widgets::Look::Small, t("Stop the countdown")).clicked() {
             send(actions, Hk::Maintenance { mode: "cancel", message: String::new(), minutes: 0 }, t("Stop the countdown?"), t("The countdown stops; nobody is disconnected.").into(), After::Maintenance);
         }
-        if ui.add_enabled(!busy, small(t("End maintenance"))).clicked() {
+        if widgets::button(ui, !busy, widgets::Look::Small, t("End maintenance")).clicked() {
             send(actions, Hk::Maintenance { mode: "disable", message: String::new(), minutes: 0 }, t("End maintenance?"), t("Everyone can log in again.").into(), After::Maintenance);
         }
     });
@@ -1271,7 +1271,7 @@ fn hotel(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut Vec<
             ui.label(RichText::new(state).strong());
         });
         let on = s.lockdown == Some(true);
-        if ui.add_enabled(!busy, small(if on { t("End the lockdown") } else { t("Start the lockdown") })).clicked() {
+        if widgets::button(ui, !busy, widgets::Look::Small, if on { t("End the lockdown") } else { t("Start the lockdown") }).clicked() {
             let question = if on { t("End the lockdown?") } else { t("Start the lockdown?") };
             let message = if on { t("Every staff rank with the panel can use it again.") } else { t("Only the highest rank can use the housekeeping panel until you end it.") };
             send(actions, Hk::Lockdown { on: !on }, question, message.into(), After::Lockdown);
@@ -1286,7 +1286,7 @@ fn hotel(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut Vec<
                 ui.selectable_value(&mut s.inputs.reload, i, *target);
             }
         });
-        if ui.add_enabled(!busy, small(t("Reload"))).clicked() {
+        if widgets::button(ui, !busy, widgets::Look::Small, t("Reload")).clicked() {
             let target = hk::RELOAD_TARGETS[s.inputs.reload];
             actions.push(Action::Send { action: Hk::Reload { target }, question: String::new(), message: String::new(), confirm: false, after: After::Nothing });
         }
@@ -1300,7 +1300,7 @@ fn word_filter(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mu
     ui.horizontal(|ui| {
         field(ui, &mut s.inputs.word, t("Word"), 200.0);
         field(ui, &mut s.inputs.replacement, t("Replacement (empty: bobba)"), 200.0);
-        if ui.add_enabled(!busy && !s.inputs.word.trim().is_empty(), small(t("Add or change"))).clicked() {
+        if widgets::button(ui, !busy && !s.inputs.word.trim().is_empty(), widgets::Look::Small, t("Add or change")).clicked() {
             let word = s.inputs.word.trim().to_string();
             actions.push(Action::Send { action: Hk::AddWord { word, replacement: s.inputs.replacement.clone() }, question: String::new(), message: String::new(), confirm: false, after: After::Words });
             s.inputs.word.clear();
@@ -1312,7 +1312,7 @@ fn word_filter(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mu
     let Some(list) = s.words.clone() else { return loading(ui, palette) };
     field(ui, &mut s.inputs.word_search, t("Search"), 200.0);
     let search = s.inputs.word_search.trim().to_lowercase();
-    let shown: Vec<hk::Word> = list.into_iter().filter(|w| search.is_empty() || w.word.to_lowercase().contains(&search)).collect();
+    let shown: Vec<&hk::Word> = list.iter().filter(|w| search.is_empty() || w.word.to_lowercase().contains(&search)).collect();
     ui.add_space(4.0);
     table(ui, "hk-words", &[200.0, 160.0, 60.0, 60.0, 70.0, 80.0], &[t("Word"), t("Replacement"), t("Hide"), t("Report"), t("Mute (s)"), ""], shown.len(), |i, row| {
         let w = &shown[i];
@@ -1322,7 +1322,7 @@ fn word_filter(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mu
         cell(row, if w.report { "✔" } else { "" });
         cell(row, w.mute.to_string());
         row.col(|ui| {
-            if ui.add_enabled(!busy, small(t("Remove"))).clicked() {
+            if widgets::button(ui, !busy, widgets::Look::Small, t("Remove")).clicked() {
                 send(actions, Hk::RemoveWord { word: w.word.clone() }, t("Remove the word?"), tf("\"{word}\" is no longer filtered.", &[("word", &w.word)]), After::Words);
             }
         });
@@ -1357,7 +1357,7 @@ fn permissions(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mu
                         v => v.to_string(),
                     };
                     let next = if value >= p.max { 0 } else { value + 1 };
-                    if ui.add_enabled(!busy, egui::Button::new(RichText::new(label).size(13.0)).min_size(egui::vec2(40.0, 22.0))).on_hover_text(tf("Click: {next}", &[("next", &next.to_string())])).clicked() {
+                    if widgets::enabled(ui, !busy, egui::Button::new(RichText::new(label).size(13.0)).min_size(egui::vec2(40.0, 22.0))).on_hover_text(tf("Click: {next}", &[("next", &next.to_string())])).clicked() {
                         send(
                             actions,
                             Hk::SetPermission { permission: p.key.clone(), rank: *rank, value: next },
@@ -1377,7 +1377,7 @@ fn bans(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut Vec<A
     let Some(list) = s.bans.clone() else { return loading(ui, palette) };
     field(ui, &mut s.inputs.ban_search, t("Search player, reason or IP"), 260.0);
     let search = s.inputs.ban_search.trim().to_lowercase();
-    let shown: Vec<hk::Ban> = list.into_iter().filter(|b| search.is_empty() || b.user.to_lowercase().contains(&search) || b.reason.to_lowercase().contains(&search) || b.ip.contains(&search)).collect();
+    let shown: Vec<&hk::Ban> = list.iter().filter(|b| search.is_empty() || b.user.to_lowercase().contains(&search) || b.reason.to_lowercase().contains(&search) || b.ip.contains(&search)).collect();
     widgets::muted(ui, palette, &tf("{count} active bans.", &[("count", &shown.len().to_string())]), 12.0);
     ui.add_space(4.0);
     table(ui, "hk-bans", &[140.0, 80.0, 220.0, 130.0, 110.0, 120.0, 90.0], &[t("Player"), t("Type"), t("Reason"), t("Ends"), t("By"), t("IP"), ""], shown.len(), |i, row| {
@@ -1389,7 +1389,7 @@ fn bans(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut Vec<A
         cell(row, &b.staff);
         cell(row, &b.ip);
         row.col(|ui| {
-            if ui.add_enabled(!busy, small(t("Revoke"))).clicked() {
+            if widgets::button(ui, !busy, widgets::Look::Small, t("Revoke")).clicked() {
                 send(actions, Hk::RevokeBan { ban: b.id }, t("Revoke the ban?"), tf("The ban of {user} ends now: {reason}", &[("user", &b.user), ("reason", &b.reason)]), After::Bans);
             }
         });
@@ -1407,7 +1407,7 @@ fn support(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut Ve
         widgets::muted(ui, palette, t("No open tickets."), 12.5);
         return;
     }
-    for ticket in &list {
+    for ticket in list.iter() {
         widgets::card_frame(palette).inner_margin(10).corner_radius(8).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
@@ -1426,13 +1426,13 @@ fn support(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut Ve
             ui.horizontal(|ui| {
                 field(ui, reply, t("Answer to the reporter"), 360.0);
                 let text = reply.clone();
-                if ui.add_enabled(!busy && !text.trim().is_empty(), small(t("Answer and close"))).clicked() {
+                if widgets::button(ui, !busy && !text.trim().is_empty(), widgets::Look::Small, t("Answer and close")).clicked() {
                     send(actions, Hk::ReplyTicket { ticket: ticket.id, message: text.clone(), close: true }, t("Answer and close the ticket?"), tf("{reporter} gets:\n\n{text}", &[("reporter", &ticket.reporter), ("text", text.trim())]), After::Tickets);
                 }
             });
             ui.horizontal(|ui| {
                 for (resolution, label) in [(Resolution::Resolved, t("Close: resolved")), (Resolution::Useless, t("Close: useless")), (Resolution::Abusive, t("Close: abusive"))] {
-                    if ui.add_enabled(!busy, small(label)).clicked() {
+                    if widgets::button(ui, !busy, widgets::Look::Small, label).clicked() {
                         send(actions, Hk::CloseTicket { ticket: ticket.id, resolution }, t("Close the ticket?"), tf("Ticket #{id} is closed as {how}.", &[("id", &ticket.id.to_string()), ("how", label)]), After::Tickets);
                     }
                 }
@@ -1446,7 +1446,7 @@ fn soundboard(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut
     let busy = s.busy;
     let Some(list) = s.sounds.clone() else { return loading(ui, palette) };
     ui.horizontal(|ui| {
-        if ui.add_enabled(!busy, small(t("New sound"))).clicked() {
+        if widgets::button(ui, !busy, widgets::Look::Small, t("New sound")).clicked() {
             s.inputs.sound = Some(hk::Sound { enabled: true, min_rank: 1, ..hk::Sound::default() });
         }
         widgets::muted(ui, palette, t("The sounds players can put on soundboard pads (soundboard_sounds). After a change the emulator loads the catalogue again."), 12.0);
@@ -1480,7 +1480,7 @@ fn soundboard(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut
                 ui.end_row();
             });
             ui.horizontal(|ui| {
-                save = ui.add_enabled(!busy && sound.problem().is_none(), widgets::primary_button(t("Save"))).clicked();
+                save = widgets::button(ui, !busy && sound.problem().is_none(), widgets::Look::Primary, t("Save")).clicked();
                 cancel = ui.add(small(t("Cancel"))).clicked();
                 if let Some(problem) = sound.problem() {
                     ui.label(RichText::new(t(&problem)).size(12.0).color(palette.error_text));
@@ -1505,16 +1505,16 @@ fn soundboard(ui: &mut egui::Ui, palette: &Palette, s: &mut State, actions: &mut
         cell(row, format!("{} s", sound.cooldown_seconds));
         cell(row, if sound.enabled { "✔" } else { "" });
         row.col(|ui| {
-            if ui.add_enabled(!busy && i > 0, small("▲")).clicked() {
+            if widgets::button(ui, !busy && i > 0, widgets::Look::Small, "▲").clicked() {
                 actions.push(Action::MoveSound(i, true));
             }
-            if ui.add_enabled(!busy && i + 1 < count, small("▼")).clicked() {
+            if widgets::button(ui, !busy && i + 1 < count, widgets::Look::Small, "▼").clicked() {
                 actions.push(Action::MoveSound(i, false));
             }
-            if ui.add_enabled(!busy, small(t("Edit"))).clicked() {
+            if widgets::button(ui, !busy, widgets::Look::Small, t("Edit")).clicked() {
                 s.inputs.sound = Some(sound.clone());
             }
-            if ui.add_enabled(!busy, small(t("Delete"))).clicked() {
+            if widgets::button(ui, !busy, widgets::Look::Small, t("Delete")).clicked() {
                 actions.push(Action::DeleteSound(sound.id));
             }
         });
@@ -1538,7 +1538,7 @@ fn sample(s: &mut State) {
     s.room = Some(hk::Room { id: 12, name: "Welcome Lounge".into(), description: "Say hi!".into(), owner_id: 1, owner: "duckie".into(), users: 14, users_max: 25, state: "open".into(), category: 2, trade_mode: 2, tags: vec!["chill".into()], public: true });
     s.inputs.room_edit = s.room.as_ref().unwrap().settings();
     s.inputs.tags = ["chill".into(), String::new()];
-    s.rooms = Some(vec![s.room.clone().unwrap()]);
+    s.rooms = Some(Arc::new(vec![s.room.clone().unwrap()]));
     s.categories = vec![(1, "Building".into()), (2, "Chat and discussion".into())];
     s.inputs.maintenance_minutes = 5;
     s.maintenance = Some(hk::MaintenanceState::default());

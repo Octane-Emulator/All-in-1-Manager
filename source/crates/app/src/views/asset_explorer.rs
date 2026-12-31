@@ -185,7 +185,8 @@ impl Pane {
             "{folders} folders, {files} files ({size})",
             &[("folders", &folders.to_string()), ("files", &files.len().to_string()), ("size", &bytes(size))],
         );
-        let selected = self.selected_items().len();
+        // Counted, not copied: this runs every frame, and Ctrl+A in a furniture folder selects thousands.
+        let selected = self.selected.iter().filter(|&&i| self.items.get(i).is_some_and(|item| !item.is_parent)).count();
         if selected > 1 {
             text += &tf(" · {count} selected", &[("count", &selected.to_string())]);
         }
@@ -1362,10 +1363,13 @@ fn arrows(ui: &egui::Ui, text: &str) -> String {
     out
 }
 
-fn key_button(palette: &Palette, key: &str, label: &str) -> egui::Button<'static> {
+/// Off, its colours are dimmed towards the button face, as [`widgets::enabled`] does with plain text.
+fn key_button(ui: &egui::Ui, palette: &Palette, key: &str, label: &str, on: bool) -> egui::Button<'static> {
+    let face = ui.visuals().widgets.inactive.weak_bg_fill;
+    let ink = |color: Color32| if on { color } else { color.lerp_to_gamma(face, 0.45) };
     let mut job = egui::text::LayoutJob::default();
-    job.append(key, 0.0, egui::TextFormat::simple(egui::FontId::new(11.5, egui::FontFamily::Name("bold".into())), palette.accent_text));
-    job.append(label, 6.0, egui::TextFormat::simple(egui::FontId::proportional(12.5), palette.text));
+    job.append(key, 0.0, egui::TextFormat::simple(egui::FontId::new(11.5, egui::FontFamily::Name("bold".into())), ink(palette.accent_text)));
+    job.append(label, 6.0, egui::TextFormat::simple(egui::FontId::proportional(12.5), ink(palette.text)));
     egui::Button::new(job).corner_radius(if theme::hotel() { 6 } else { 8 }).min_size(egui::vec2(0.0, 30.0))
 }
 
@@ -1616,7 +1620,7 @@ impl View for AssetExplorerView {
                 ("Ctrl+R", t("Refresh"), Action::Refresh),
             ];
             for (key, label, action) in buttons {
-                if ui.add_enabled(!busy, key_button(palette, key, label)).clicked() {
+                if widgets::enabled(ui, !busy, key_button(ui, palette, key, label, !busy)).clicked() {
                     actions.push(action);
                 }
             }
@@ -1650,8 +1654,11 @@ impl View for AssetExplorerView {
         for action in actions {
             self.act(action, shared);
         }
-        if egui::DragAndDrop::has_payload_of_type::<DragPayload>(&ctx) || busy {
+        if egui::DragAndDrop::has_payload_of_type::<DragPayload>(&ctx) {
             ctx.request_repaint();
+        } else if busy {
+            // The progress asks for a draw on each update; this only keeps the spinner turning in between.
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
     }
 
