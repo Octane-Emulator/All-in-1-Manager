@@ -72,7 +72,7 @@ impl LogLines {
 }
 
 /// The lines a log view shows at most.
-const VIEW_LINES: usize = 2000;
+const VIEW_LINES: usize = 500;
 
 /// Per log: when "Copied 3 lines" was shown, so the label goes back after 2 seconds.
 #[derive(Clone, Copy, Default)]
@@ -123,7 +123,8 @@ pub fn show(ui: &mut egui::Ui, id: &str, log: &mut LogLines, height: Option<f32>
     });
     let selection = response.inner;
 
-    // Copy log, floating in the top right corner.
+    // Copy log, floating in the top right corner. The log is dark in both themes, so the button's text is light in
+    // both (the light theme's dark text was unreadable on it).
     let rect = response.response.rect;
     if !log.is_empty() {
         let now = ui.input(|i| i.time);
@@ -143,7 +144,7 @@ pub fn show(ui: &mut egui::Ui, id: &str, log: &mut LogLines, height: Option<f32>
         // (a page's status line) was then drawn over the log's first lines.
         let mut corner = ui.new_child(egui::UiBuilder::new().max_rect(button_rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
         let button = corner
-            .add_sized(button_rect.size(), egui::Button::new(RichText::new(caption).size(11.0)).fill(Color32::from_rgba_unmultiplied(40, 50, 64, 220)))
+            .add_sized(button_rect.size(), egui::Button::new(RichText::new(caption).size(11.0).color(Color32::from_rgb(226, 232, 240))).fill(Color32::from_rgba_unmultiplied(40, 50, 64, 220)))
             .on_hover_text(t("Copies the whole log to the clipboard, or only the lines you selected. Ctrl+C does the same."));
         if button.clicked() {
             let copied = copy(ui.ctx(), log, selection);
@@ -191,8 +192,9 @@ mod tests {
         assert_eq!(log.lines().len(), 5000, "Copy log and History keep all of it");
         let text = log.text().to_string();
         assert_eq!(text.lines().count(), VIEW_LINES + 1);
-        assert!(text.starts_with("... 3000 earlier lines"));
-        assert_eq!(text.lines().nth(1), Some("line 3000"));
+        let first = 5000 - VIEW_LINES;
+        assert!(text.starts_with(&format!("... {first} earlier lines")));
+        assert_eq!(text.lines().nth(1), Some(format!("line {first}").as_str()));
         assert!(text.ends_with("line 4999"));
         let mut short = LogLines::default();
         short.push("one");

@@ -130,6 +130,9 @@ struct Pane {
     /// The Without offer tab: the furni selected (items_base ids) and the search.
     furni_selected: Vec<i64>,
     furni_search: String,
+    /// What the furni search found last: for that search and that list, the ids in the list's order.
+    /// Searching thousands of furni each frame (twice) was the tab's cost while dragging.
+    furni_found: Option<(String, Arc<Vec<Furni>>, Arc<Vec<i64>>)>,
     /// The search of the open page's offers: the ones it finds can be selected at once, the others are dimmed.
     offer_search: String,
 }
@@ -2176,7 +2179,7 @@ impl View for CatalogExplorerView {
                 Action::SortPages { parent, sort } => ctl.spawn(move |c| c.sort_pages(parent, sort)),
                 Action::OpenSort { ids, page } => {
                     let mut s = self.state.lock();
-                    let sort = s.last_sort.unwrap_or(OfferSort::NAME_UP);
+                    let sort = opening_sort(s.last_sort, &SortKey::of_page(s.cat, &page_layout(&s.pages, page)));
                     s.sort_form = Some(SortForm { ids, page, sort });
                 }
                 Action::OpenOfferChange { ids, page } => {
@@ -2239,7 +2242,7 @@ fn released<P: std::any::Any + Send + Sync>(response: &egui::Response) -> Option
 }
 
 /// The furni an offer shows: its first items_base id.
-fn first_furni(offer: &Offer) -> Option<i64> {
+pub(super) fn first_furni(offer: &Offer) -> Option<i64> {
     catalog_admin::item_ids(&offer.item_ids).and_then(|ids| ids.first().copied())
 }
 
@@ -2251,13 +2254,13 @@ fn header(ui: &mut egui::Ui, palette: &Palette, s: &mut State, shared: &Shared, 
             }
             let ready = (s.session.is_some() || s.sample) && !s.busy;
             let publish = if s.unpublished { t("Publish changes") } else { t("Publish") };
-            if ui.add_enabled(ready && !s.sample, widgets::primary_button(publish)).on_hover_text(t("The emulator loads the catalogue again and tells the players online to refresh it.")).clicked() {
+            if widgets::button(ui, ready && !s.sample, widgets::Look::Primary, publish).on_hover_text(t("The emulator loads the catalogue again and tells the players online to refresh it.")).clicked() {
                 actions.push(Action::Publish);
             }
-            if ui.add_enabled(ready && s.undo.is_some(), widgets::secondary_button(t("Undo"))).on_hover_text(t("Puts the last drop back.")).clicked() {
+            if widgets::button(ui, ready && s.undo.is_some(), widgets::Look::Secondary, t("Undo")).on_hover_text(t("Puts the last drop back.")).clicked() {
                 actions.push(Action::Undo);
             }
-            if ui.add_enabled(ready && !s.sample, widgets::secondary_button(t("Refresh"))).clicked() {
+            if widgets::button(ui, ready && !s.sample, widgets::Look::Secondary, t("Refresh")).clicked() {
                 actions.push(Action::Refresh);
             }
             let label = if s.two { t("One window") } else { t("Two windows") };
@@ -2385,6 +2388,17 @@ fn light_fields(ui: &mut egui::Ui) {
     visuals.override_text_color = Some(game::TEXT);
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, game::TILE_EDGE);
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, game::accent());
+    // Buttons in the light panes: light grey like the game's, so their dark text reads (the app's own dark blue made
+    // Select all and Clear almost unreadable here).
+    for (state, fill) in [
+        (&mut visuals.widgets.inactive, game::TILE),
+        (&mut visuals.widgets.hovered, Color32::from_rgb(222, 227, 232)),
+        (&mut visuals.widgets.active, game::TILE_EDGE),
+    ] {
+        state.weak_bg_fill = fill;
+        state.bg_fill = fill;
+    }
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, game::accent());
     visuals.selection.stroke = Stroke::new(1.0_f32, game::accent());
     visuals.text_cursor.stroke = Stroke::new(1.5_f32, game::TEXT);
 }
@@ -2435,7 +2449,10 @@ fn navigation(ui: &mut egui::Ui, ctx: &egui::Context, s: &mut State, images: &mu
         if s.panes[index].root == Some(UNOFFERED) {
             ui.add(egui::TextEdit::singleline(&mut s.panes[index].furni_search).hint_text(RichText::new(t("Search furni")).italics()).desired_width(NAV_WIDTH - 12.0));
             // Select every furni the search finds at once, to drag them together.
-            let found: Vec<i64> = s.unoffered.as_ref().map(|list| matching_furni(list, &s.panes[index].furni_search).map(|f| f.id).collect()).unwrap_or_default();
+            let found: Arc<Vec<i64>> = match s.unoffered.clone() {
+                Some(list) => found_furni(&mut s.panes[index], &list),
+                None => Arc::default(),
+            };
             let pane = &mut s.panes[index];
             ui.horizontal_wrapped(|ui| {
                 let label = if pane.furni_search.trim().is_empty() {
@@ -2443,8 +2460,8 @@ fn navigation(ui: &mut egui::Ui, ctx: &egui::Context, s: &mut State, images: &mu
                 } else {
                     tf("Select all found ({count})", &[("count", &found.len().to_string())])
                 };
-                if ui.add_enabled(!found.is_empty(), egui::Button::new(RichText::new(label).size(11.5))).on_hover_text(t("Selects every furni the search finds (Ctrl+A); then drag one of them to take them all.")).clicked() {
-                    pane.furni_selected = found.clone();
+                if widgets::enabled(ui, !found.is_empty(), egui::Button::new(RichText::new(label).size(11.5))).on_hover_text(t("Selects every furni the search finds (Ctrl+A); then drag one of them to take them all.")).clicked() {
+                    pane.furni_selected = found.to_vec();
                 }
                 if !pane.furni_selected.is_empty() && ui.add(egui::Button::new(RichText::new(tf("Clear ({count})", &[("count", &pane.furni_selected.len().to_string())])).size(11.5))).clicked() {
                     pane.furni_selected.clear();
@@ -2643,11 +2660,15 @@ fn content(ui: &mut egui::Ui, ctx: &egui::Context, s: &mut State, images: &mut I
             return;
         };
         // Find offers on the page, and select every one it finds (or all of them) at once, to drag them together.
-        let found: Vec<i64> = {
+        let searching = !s.panes[index].offer_search.trim().is_empty();
+        // Without a search every offer is found: no name to work out for each one, each frame.
+        let found: Vec<i64> = if searching {
             let search = s.panes[index].offer_search.clone();
             offers.iter().filter(|o| offer_matches(s, o, &search)).map(|o| o.id).collect()
+        } else {
+            offers.iter().map(|o| o.id).collect()
         };
-        let searching = !s.panes[index].offer_search.trim().is_empty();
+        let found_set: HashSet<i64> = if searching { found.iter().copied().collect() } else { HashSet::new() };
         ui.horizontal(|ui| {
             light_fields(ui);
             let pane = &mut s.panes[index];
@@ -2657,8 +2678,7 @@ fn content(ui: &mut egui::Ui, ctx: &egui::Context, s: &mut State, images: &mut I
             } else {
                 tf("Select all ({count})", &[("count", &found.len().to_string())])
             };
-            if ui
-                .add_enabled(!found.is_empty(), egui::Button::new(RichText::new(label).size(11.5)))
+            if widgets::enabled(ui, !found.is_empty(), egui::Button::new(RichText::new(label).size(11.5)))
                 .on_hover_text(t("Selects every offer the search finds (Ctrl+A over the page); then drag one of them to take them all."))
                 .clicked()
             {
@@ -2726,7 +2746,7 @@ fn content(ui: &mut egui::Ui, ctx: &egui::Context, s: &mut State, images: &mut I
                             draw_prices(painter, images, offer, egui::Rect::from_min_max(egui::pos2(cell.left(), rect.bottom() + 2.0), cell.max));
                         }
                         // While searching, what the search does not find is dimmed.
-                        if searching && !found.contains(&offer.id) {
+                        if searching && !found_set.contains(&offer.id) {
                             painter.rect_filled(cell, CornerRadius::same(6), Color32::from_black_alpha(140));
                         }
                         if catalog_admin::item_ids(&offer.item_ids).is_some_and(|ids| ids.len() > 1) {
@@ -2929,11 +2949,13 @@ fn unoffered(ui: &mut egui::Ui, ctx: &egui::Context, s: &mut State, images: &mut
             ui.painter().text(bar.left_center() + egui::vec2(12.0, 9.0), egui::Align2::LEFT_CENTER, t("Reading the furni and the offers ..."), egui::FontId::proportional(11.0), game::MUTED);
             return;
         };
-        let shown: Vec<Furni> = matching_furni(&list, &s.panes[index].furni_search).take(UNOFFERED_SHOWN).cloned().collect();
+        let found = found_furni(&mut s.panes[index], &list);
+        let first: HashSet<i64> = found.iter().take(UNOFFERED_SHOWN).copied().collect();
+        let shown: Vec<Furni> = list.iter().filter(|f| first.contains(&f.id)).take(UNOFFERED_SHOWN).cloned().collect();
         // Ctrl+A over the list selects every furni the search finds, the ones not shown too.
         let over = ui.rect_contains_pointer(ui.max_rect());
         if over && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::A)) && !ctx.wants_keyboard_input() {
-            s.panes[index].furni_selected = matching_furni(&list, &s.panes[index].furni_search).map(|f| f.id).collect();
+            s.panes[index].furni_selected = found.to_vec();
         }
         let selected_count = s.panes[index].furni_selected.len();
         let facts = if shown.len() == UNOFFERED_SHOWN {
@@ -3018,6 +3040,18 @@ fn offer_matches(s: &State, offer: &Offer, search: &str) -> bool {
     furni.is_some_and(|f| f.item_name.to_lowercase().contains(&search)) || offer_name(offer, furni, &s.chat_styles).to_lowercase().contains(&search)
 }
 
+/// The ids the furni search finds in `list`, worked out again only when the search or the list changed.
+fn found_furni(pane: &mut Pane, list: &Arc<Vec<Furni>>) -> Arc<Vec<i64>> {
+    match &pane.furni_found {
+        Some((search, of, ids)) if *search == pane.furni_search && Arc::ptr_eq(of, list) => ids.clone(),
+        _ => {
+            let ids = Arc::new(matching_furni(list, &pane.furni_search).map(|f| f.id).collect::<Vec<_>>());
+            pane.furni_found = Some((pane.furni_search.clone(), list.clone(), ids.clone()));
+            ids
+        }
+    }
+}
+
 /// The furni of the Without offer list that the search finds: by class name, name or id.
 fn matching_furni<'a>(list: &'a [Furni], search: &str) -> impl Iterator<Item = &'a Furni> + 'a {
     let search = search.trim().to_lowercase();
@@ -3081,7 +3115,7 @@ fn editor_window(ctx: &egui::Context, palette: &Palette, s: &mut State, images: 
                     ui.label(RichText::new(caption).size(17.0).strong());
                     ui.label(RichText::new(format!("{} id {}", real_table(s.cat, "catalog_pages"), editor.id)).size(12.0).color(palette.muted));
                     ui.label(RichText::new(t("Every column of the page's catalog_pages row: caption, layout, icon, parent, order, rank, visible, texts and images ... Changed values are marked; Save writes only those.")).size(11.5).color(palette.muted));
-                    if ui.add_enabled(!editor.saving, widgets::secondary_button(t("Translate texts ..."))).on_hover_text(t("Translate the page's texts with Google Translate, as Octane UI's page editor does; the HTML stays as it is.")).clicked() {
+                    if widgets::button(ui, !editor.saving, widgets::Look::Secondary, t("Translate texts ...")).on_hover_text(t("Translate the page's texts with Google Translate, as Octane UI's page editor does; the HTML stays as it is.")).clicked() {
                         open_translator = true;
                     }
                 } else if editor.table == "catalog_items" {
@@ -3187,7 +3221,7 @@ fn editor_window(ctx: &egui::Context, palette: &Palette, s: &mut State, images: 
                         });
                         if editor.table == "catalog_pages"
                             && catalog_admin::PAGE_TEXT_COLUMNS.contains(&column.name.as_str())
-                            && ui.add_enabled(!editor.nulls[i], widgets::secondary_button(t("HTML ..."))).on_hover_text(t("A small HTML editor with a preview; only the HTML Octane UI and the gameserver both show is kept.")).clicked()
+                            && widgets::button(ui, !editor.nulls[i], widgets::Look::Secondary, t("HTML ...")).on_hover_text(t("A small HTML editor with a preview; only the HTML Octane UI and the gameserver both show is kept.")).clicked()
                         {
                             open_html = Some(i);
                         }
@@ -3210,7 +3244,7 @@ fn editor_window(ctx: &egui::Context, palette: &Palette, s: &mut State, images: 
                             if let Some(texture) = texture {
                                 sharp_image(ui.painter(), &texture, rect.center(), rect.size(), 1);
                             }
-                            if ui.add_enabled(!editor.nulls[i], widgets::secondary_button(t("Choose ..."))).clicked() {
+                            if widgets::button(ui, !editor.nulls[i], widgets::Look::Secondary, t("Choose ...")).clicked() {
                                 open_picker = Some((i, icon));
                             }
                         }
@@ -3282,10 +3316,10 @@ fn editor_window(ctx: &egui::Context, palette: &Palette, s: &mut State, images: 
         }
         ui.horizontal(|ui| {
             let label = if changed > 0 { tf("Save changes ({count})", &[("count", &changed.to_string())]) } else { t("Save").to_string() };
-            if ui.add_enabled(changed > 0 && row_issue.is_none() && !editor.saving && !s.sample, widgets::primary_button(&label)).clicked() {
+            if widgets::button(ui, changed > 0 && row_issue.is_none() && !editor.saving && !s.sample, widgets::Look::Primary, &label).clicked() {
                 actions.push(Action::SaveRow);
             }
-            if ui.add_enabled(changed > 0 && !editor.saving, widgets::secondary_button(t("Undo changes"))).clicked() {
+            if widgets::button(ui, changed > 0 && !editor.saving, widgets::Look::Secondary, t("Undo changes")).clicked() {
                 editor.values = original.iter().map(|v| v.clone().unwrap_or_default()).collect();
                 editor.nulls = original.iter().map(Option::is_none).collect();
                 editor.status = Status::default();
@@ -3814,7 +3848,7 @@ fn move_offers_window(ctx: &egui::Context, palette: &Palette, s: &mut State, ima
                         sharp_image(ui.painter(), &texture, rect.center(), rect.size(), 1);
                     }
                     let button = egui::Button::new(RichText::new(format!("{name}  #{id}")).size(12.5)).frame(false);
-                    if ui.add_enabled(!busy, button).clicked() {
+                    if widgets::enabled(ui, !busy, button).clicked() {
                         actions.push(Action::Place { ids: form.ids.clone(), page: *id, before: None, copy: form.copy });
                         close = true;
                     }
@@ -3887,11 +3921,11 @@ fn offer_change_window(ctx: &egui::Context, palette: &Palette, s: &mut State, im
                 ("amount", &mut form.amount, 10_000),
             ] {
                 ui.checkbox(&mut field.0, label);
-                ui.add_enabled(field.0, egui::DragValue::new(&mut field.1).range(if label == "amount" { 1 } else { 0 }..=max));
+                widgets::enabled_with(ui, field.0, &mut field.1, |ui, value| ui.add(egui::DragValue::new(value).range(if label == "amount" { 1 } else { 0 }..=max)));
                 ui.end_row();
             }
             ui.checkbox(&mut form.club_only.0, "club_only");
-            ui.add_enabled(form.club_only.0, egui::Checkbox::new(&mut form.club_only.1, t("Habbo Club only")));
+            widgets::enabled_with(ui, form.club_only.0, &mut form.club_only.1, |ui, value| ui.add(egui::Checkbox::new(value, t("Habbo Club only"))));
             ui.end_row();
         });
         ui.add_space(6.0);
@@ -3911,7 +3945,7 @@ fn offer_change_window(ctx: &egui::Context, palette: &Palette, s: &mut State, im
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             let ready = !change.is_empty() && problem.is_none() && !busy;
-            if ui.add_enabled(ready, widgets::primary_button(&tf("Change {count} offers", &[("count", &form.ids.len().to_string())]))).clicked() {
+            if widgets::button(ui, ready, widgets::Look::Primary, &tf("Change {count} offers", &[("count", &form.ids.len().to_string())])).clicked() {
                 actions.push(Action::ChangeOffers);
             }
             if ui.add(widgets::secondary_button(t("Cancel"))).clicked() {
@@ -3934,7 +3968,8 @@ struct SortForm {
 /// Sorts a page's offers (or a selection, in its own places) on up to three keys: first by, then by, then by.
 fn sort_window(ctx: &egui::Context, palette: &Palette, s: &mut State, actions: &mut Vec<Action>) {
     let busy = s.busy;
-    let keys = SortKey::of(s.cat);
+    let Some(page) = s.sort_form.as_ref().map(|f| f.page) else { return };
+    let keys = SortKey::of_page(s.cat, &page_layout(&s.pages, page));
     let Some(form) = s.sort_form.as_mut() else { return };
     let title = tf("Sort {count} offers", &[("count", &form.ids.len().to_string())]);
     match multi_sort::window(ctx, palette, "catalog-offers", &title, &title, &keys, &mut form.sort, busy) {
@@ -4171,7 +4206,7 @@ fn builder_window(ctx: &egui::Context, palette: &Palette, s: &mut State, actions
                 let response = ui.add(egui::TextEdit::singleline(&mut builder.prefix).hint_text("rare_dragonlamp").desired_width(200.0));
                 let enter = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let ready = builder.prefix.trim().chars().count() >= 3 && !busy;
-                if (ui.add_enabled(ready, widgets::secondary_button(t("Find furni"))).clicked() || enter) && ready {
+                if (widgets::button(ui, ready, widgets::Look::Secondary, t("Find furni")).clicked() || enter) && ready {
                     actions.push(Action::BuilderFind);
                 }
             });
@@ -4209,7 +4244,7 @@ fn builder_window(ctx: &egui::Context, palette: &Palette, s: &mut State, actions
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             let ready = !busy && !builder.caption.trim().is_empty() && builder.found.as_ref().is_some_and(|f| !f.is_empty());
-            if ui.add_enabled(ready, widgets::primary_button(t("Build page"))).clicked() {
+            if widgets::button(ui, ready, widgets::Look::Primary, t("Build page")).clicked() {
                 actions.push(Action::BuilderBuild);
             }
             if ui.add(widgets::secondary_button(t("Cancel"))).clicked() {
@@ -4298,7 +4333,7 @@ fn shown_name(images: &Images, offer: &Offer, furni: Option<&Furni>) -> String {
 
 /// What offers can be sorted on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SortKey {
+pub(super) enum SortKey {
     /// The name the windows show: furnidata's (or the habbicon's, the chat bubble's), case blind.
     Name,
     /// The furni's class name (items_base.item_name), case blind.
@@ -4315,6 +4350,10 @@ enum SortKey {
     Type,
     /// The offer's own name (catalog_items.catalog_name), case blind.
     CatalogName,
+    /// A club gift's days of Habbo Club needed (its extradata). Club gift pages only.
+    Days,
+    /// A club gift's VIP mark (club_only). Club gift pages only.
+    Vip,
 }
 
 impl multi_sort::Field for SortKey {
@@ -4328,6 +4367,8 @@ impl multi_sort::Field for SortKey {
             SortKey::Limited => t("Limited (LTD)"),
             SortKey::Type => t("Furni type"),
             SortKey::CatalogName => t("Catalogue name"),
+            SortKey::Days => t("HC days needed"),
+            SortKey::Vip => t("VIP mark"),
         }
     }
 
@@ -4338,6 +4379,8 @@ impl multi_sort::Field for SortKey {
             SortKey::Currency => [t("credits first, then by currency number"), t("highest currency number first")],
             SortKey::Hc => [t("HC first"), t("HC last")],
             SortKey::Limited => [t("LTD first, smallest series first"), t("LTD last")],
+            SortKey::Days => [t("fewest days first"), t("most days first")],
+            SortKey::Vip => [t("with the mark first"), t("with the mark last")],
         }
     }
 }
@@ -4347,16 +4390,32 @@ impl SortKey {
         [SortKey::Name, SortKey::ClassName, SortKey::CatalogName, SortKey::Type, SortKey::Price, SortKey::Currency, SortKey::Hc, SortKey::Limited];
 
     /// The keys a catalogue has: the Builders Club sells free, one at a time, never HC or limited.
-    fn of(cat: Catalogue) -> Vec<SortKey> {
+    pub(super) fn of(cat: Catalogue) -> Vec<SortKey> {
         match cat {
             Catalogue::Normal => SortKey::ALL.to_vec(),
             _ => vec![SortKey::Name, SortKey::ClassName, SortKey::CatalogName, SortKey::Type],
         }
     }
+
+    /// The keys of one page: a club gift page sorts on the days of HC needed and the VIP mark (its gifts are free,
+    /// so price, currency and limited mean nothing there).
+    pub(super) fn of_page(cat: Catalogue, layout: &str) -> Vec<SortKey> {
+        if cat == Catalogue::Normal && layout == catalog_admin::CLUB_GIFT_LAYOUT {
+            vec![SortKey::Name, SortKey::ClassName, SortKey::CatalogName, SortKey::Days, SortKey::Vip]
+        } else {
+            SortKey::of(cat)
+        }
+    }
+}
+
+/// The sort the window opens with: the last one when every key of it is one of `keys` (the page may be of another
+/// kind), else by name.
+pub(super) fn opening_sort(last: Option<OfferSort>, keys: &[SortKey]) -> OfferSort {
+    last.filter(|sort| sort.keys().all(|(key, _)| keys.contains(&key))).unwrap_or(OfferSort::NAME_UP)
 }
 
 /// How a selection of offers is sorted: up to three keys; then by id.
-type OfferSort = multi_sort::Sort<SortKey>;
+pub(super) type OfferSort = multi_sort::Sort<SortKey>;
 
 /// What the pages under a page can be sorted on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4427,15 +4486,20 @@ pub(super) fn sorted_pages(pages: &[Page], parent: i64, sort: &PageSort) -> Vec<
 }
 
 impl OfferSort {
-    const NAME_UP: OfferSort = multi_sort::Sort([Some((SortKey::Name, false)), None, None]);
+    pub(super) const NAME_UP: OfferSort = multi_sort::Sort([Some((SortKey::Name, false)), None, None]);
     const NAME_DOWN: OfferSort = multi_sort::Sort([Some((SortKey::Name, true)), None, None]);
     const CHEAPEST: OfferSort = multi_sort::Sort([Some((SortKey::Price, false)), Some((SortKey::Name, false)), None]);
     const DEAREST: OfferSort = multi_sort::Sort([Some((SortKey::Price, true)), Some((SortKey::Name, false)), None]);
 }
 
+/// The layout of a page ("" when it is not known).
+pub(super) fn page_layout(pages: &[Page], id: i64) -> String {
+    pages.iter().find(|p| p.id == id).map(|p| p.layout.clone()).unwrap_or_default()
+}
+
 /// The page's offers in their new order: the ones of `ids` sorted in the places they had, the others where they are.
 /// `name`: the name the windows show; `furni`: the furni's class name and type.
-fn sorted_offers(offers: &[Offer], ids: &[i64], sort: OfferSort, name: impl Fn(&Offer) -> String, furni: impl Fn(&Offer) -> (String, String)) -> Vec<i64> {
+pub(super) fn sorted_offers(offers: &[Offer], ids: &[i64], sort: OfferSort, name: impl Fn(&Offer) -> String, furni: impl Fn(&Offer) -> (String, String)) -> Vec<i64> {
     let mut chosen: Vec<(&Offer, String, (String, String))> = offers
         .iter()
         .filter(|o| ids.contains(&o.id))
@@ -4455,7 +4519,8 @@ fn sorted_offers(offers: &[Offer], ids: &[i64], sort: OfferSort, name: impl Fn(&
                     let currency = |o: &Offer| if o.cost_points > 0 { o.points_type } else { -1 };
                     currency(a).cmp(&currency(b))
                 }
-                SortKey::Hc => b.club_only.cmp(&a.club_only),
+                SortKey::Hc | SortKey::Vip => b.club_only.cmp(&a.club_only),
+                SortKey::Days => catalog_admin::club_gift_days(&a.extradata).cmp(&catalog_admin::club_gift_days(&b.extradata)),
                 SortKey::Limited => {
                     let series = |o: &Offer| (o.limited_stack <= 0, o.limited_stack);
                     series(a).cmp(&series(b))
@@ -4910,10 +4975,10 @@ fn translator_window(ctx: &egui::Context, palette: &Palette, s: &mut State, acti
         ui.horizontal(|ui| {
             let any = translator.columns.iter().any(|(_, on)| *on);
             let label = if translator.busy { t("Translating ...") } else { t("Translate") };
-            if ui.add_enabled(any && !translator.busy && !s.sample, widgets::primary_button(label)).clicked() {
+            if widgets::button(ui, any && !translator.busy && !s.sample, widgets::Look::Primary, label).clicked() {
                 actions.push(Action::TranslateTexts);
             }
-            if ui.add_enabled(!translator.busy, widgets::secondary_button(t("Cancel"))).clicked() {
+            if widgets::button(ui, !translator.busy, widgets::Look::Secondary, t("Cancel")).clicked() {
                 close = true;
             }
         });
@@ -5030,6 +5095,20 @@ mod tests {
     }
 
     #[test]
+    fn the_furni_search_is_worked_out_again_only_when_it_changed() {
+        let furni = |id: i64, class: &str| Furni { id, item_name: class.into(), ..Furni::default() };
+        let list = Arc::new(vec![furni(1, "chair"), furni(2, "bed"), furni(3, "chair_2")]);
+        let mut pane = Pane { furni_search: "chair".into(), ..Pane::default() };
+        let first = found_furni(&mut pane, &list);
+        assert_eq!(*first, [1, 3]);
+        assert!(Arc::ptr_eq(&first, &found_furni(&mut pane, &list)), "same search, same list: kept");
+        pane.furni_search = "bed".into();
+        assert_eq!(*found_furni(&mut pane, &list), [2]);
+        let reloaded = Arc::new(vec![furni(2, "bed"), furni(4, "bed_big")]);
+        assert_eq!(*found_furni(&mut pane, &reloaded), [2, 4]);
+    }
+
+    #[test]
     fn the_page_search_finds_offers_by_name_class_or_id() {
         let mut s = State::default();
         s.furni.insert(7, Furni { id: 7, item_name: "chair_norja".into(), public_name: "Norja Seat".into(), ..Furni::default() });
@@ -5098,6 +5177,25 @@ mod tests {
         assert_eq!(sorted_offers(&page, &all, sort(&[(SortKey::Limited, false)]), none, class), [4, 3, 1, 2, 5]);
         assert_eq!(sorted_offers(&page, &all, sort(&[(SortKey::Currency, false)]), none, class), [1, 2, 5, 4, 3]);
         assert_eq!(sorted_offers(&page, &all, sort(&[(SortKey::Currency, true)]), none, class), [3, 4, 1, 2, 5]);
+    }
+
+    #[test]
+    fn a_club_gift_page_sorts_on_the_days_and_the_vip_mark() {
+        let keys = SortKey::of_page(Catalogue::Normal, catalog_admin::CLUB_GIFT_LAYOUT);
+        assert_eq!(keys, [SortKey::Name, SortKey::ClassName, SortKey::CatalogName, SortKey::Days, SortKey::Vip]);
+        assert_eq!(SortKey::of_page(Catalogue::Normal, "default_3x3"), SortKey::of(Catalogue::Normal));
+        let gift = |id: i64, days: &str, vip: bool| Offer { id, catalog_name: format!("club_gift_{id}"), extradata: days.into(), club_only: vip, ..Offer::default() };
+        let page = [gift(1, "62", false), gift(2, "31", true), gift(3, "0", false), gift(4, "31", false)];
+        let none = |_: &Offer| String::new();
+        let class = |_: &Offer| (String::new(), String::new());
+        let all = [1, 2, 3, 4];
+        assert_eq!(sorted_offers(&page, &all, OfferSort::of(&[(SortKey::Days, false)]), none, class), [3, 2, 4, 1]);
+        assert_eq!(sorted_offers(&page, &all, OfferSort::of(&[(SortKey::Days, true), (SortKey::Vip, true)]), none, class), [1, 4, 2, 3]);
+        // The last sort of a gift page does not open on a normal page, nor the other way.
+        let by_days = OfferSort::of(&[(SortKey::Days, false)]);
+        assert_eq!(opening_sort(Some(by_days), &SortKey::of(Catalogue::Normal)), OfferSort::NAME_UP);
+        assert_eq!(opening_sort(Some(by_days), &keys), by_days);
+        assert_eq!(opening_sort(Some(OfferSort::CHEAPEST), &keys), OfferSort::NAME_UP);
     }
 
     #[test]

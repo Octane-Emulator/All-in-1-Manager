@@ -123,7 +123,8 @@ impl AssetToolsView {
             let log_state = state.clone();
             let log = move |line: &str| {
                 log_state.lock().log.push(line);
-                ctx.request_repaint();
+                // Lines that come together are drawn together (see gui::step::LOG_REDRAW).
+                ctx.request_repaint_after(crate::gui::step::LOG_REDRAW);
             };
             let stopped = {
                 let stop = stop.clone();
@@ -246,7 +247,7 @@ impl View for AssetToolsView {
                 (Tool::CompileHab, t("Decompiled_HAB_Files → Compiled_HAB_Files: each edited folder packed as .hab again.")),
             ] {
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(!running, widgets::secondary_button(&Self::title(tool)).min_size(egui::vec2(190.0, 34.0))).clicked() {
+                    if widgets::enabled(ui, !running, widgets::secondary_button(&Self::title(tool)).min_size(egui::vec2(190.0, 34.0))).clicked() {
                         start = Some(tool);
                     }
                     ui.add(egui::Label::new(RichText::new(what).size(12.0).color(palette.muted)).wrap());
@@ -278,7 +279,7 @@ impl View for AssetToolsView {
                     ui.label(RichText::new(t(kind_title(kind))).size(13.5).strong());
                     for source in [Source::Swf, Source::Nitro] {
                         let tool = Tool::Convert(kind, source);
-                        if ui.add_enabled(!running, widgets::secondary_button(&Self::title(tool)).min_size(egui::vec2(210.0, 32.0))).clicked() {
+                        if widgets::enabled(ui, !running, widgets::secondary_button(&Self::title(tool)).min_size(egui::vec2(210.0, 32.0))).clicked() {
                             start = Some(tool);
                         }
                     }

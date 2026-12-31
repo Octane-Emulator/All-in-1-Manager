@@ -32,6 +32,14 @@ fn plugin_folder() -> PathBuf {
     aio_core::config_dir::directory().join("plugins").join("room-rip")
 }
 
+/// A capture of the list, with its file's time and what the list shows of it.
+struct CaptureEntry {
+    path: PathBuf,
+    modified: std::time::SystemTime,
+    capture: RoomCapture,
+    summary: room::CaptureSummary,
+}
+
 fn captures_folder() -> PathBuf {
     plugin_folder().join("captures")
 }
@@ -104,7 +112,9 @@ pub struct RoomRipView {
     furnidata_url: String,
     /// "Read the wired" may double click a box where Open is unknown or gets no answer (it blinks for everyone).
     double_click: bool,
-    captures: Vec<(PathBuf, RoomCapture)>,
+    /// The captures, newest first: each with its file's time and its summary, worked out once. A file whose time did
+    /// not change is not read again (a capture of a big room is megabytes of JSON, and every room entered reloads).
+    captures: Vec<CaptureEntry>,
     imports: Vec<(PathBuf, ImportRecord)>,
     form: Option<Form>,
 }
@@ -130,7 +140,23 @@ impl RoomRipView {
     }
 
     fn reload(&mut self) {
-        self.captures = room::list_captures(&captures_folder());
+        let mut known: std::collections::HashMap<PathBuf, CaptureEntry> = std::mem::take(&mut self.captures).into_iter().map(|e| (e.path.clone(), e)).collect();
+        let mut list: Vec<CaptureEntry> = std::fs::read_dir(captures_folder())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "json"))
+            .filter_map(|path| {
+                let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok()?;
+                match known.remove(&path) {
+                    Some(entry) if entry.modified == modified => Some(entry),
+                    _ => RoomCapture::load(&path).ok().map(|capture| CaptureEntry { summary: capture.summary(), path, modified, capture }),
+                }
+            })
+            .collect();
+        list.sort_by_key(|entry| std::cmp::Reverse(entry.modified));
+        self.captures = list;
         self.imports = std::fs::read_dir(imports_folder())
             .into_iter()
             .flatten()
@@ -225,7 +251,7 @@ impl RoomRipView {
                             self.command(Command::StopReading);
                         }
                     } else {
-                        if ui.add_enabled(connected.is_some(), widgets::primary_button(t("Read the wired"))).clicked() {
+                        if widgets::button(ui, connected.is_some(), widgets::Look::Primary, t("Read the wired")).clicked() {
                             self.state.lock().reading = true;
                             self.command(Command::ReadWired { double_click: self.double_click });
                         }
@@ -341,7 +367,7 @@ impl RoomRipView {
             let log_ctx = ctx.clone();
             let log = move |line: &str| {
                 log_state.lock().log.push(line);
-                log_ctx.request_repaint();
+                log_ctx.request_repaint_after(crate::gui::step::LOG_REDRAW);
             };
             let dialogs = shared.dialogs.clone();
             let ask = move |question: String| -> futures::future::BoxFuture<'static, bool> {
@@ -412,15 +438,14 @@ impl RoomRipView {
                     ui.label(RichText::new(h).size(12.0).strong().color(palette.muted));
                 }
                 ui.end_row();
-                for (index, (_, capture)) in self.captures.iter().enumerate() {
-                    let summary = capture.summary();
+                for (index, CaptureEntry { capture, summary, .. }) in self.captures.iter().enumerate() {
                     ui.label(RichText::new(&summary.name).strong()).on_hover_text(tf("Room {id}, by {owner}", &[("id", &summary.room_id.to_string()), ("owner", &summary.owner)]));
                     ui.label(&capture.hotel);
                     ui.label(tf("{floor} floor, {wall} wall", &[("floor", &summary.floor_items.to_string()), ("wall", &summary.wall_items.to_string())]));
                     let wired = if summary.wired_boxes == 0 { "-".to_string() } else { format!("{} / {}", summary.wired_read, summary.wired_boxes) };
                     ui.label(wired);
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(shared.session().is_some(), widgets::primary_button(t("Import ..."))).on_disabled_hover_text(t("Log in to the server of your hotel first.")).clicked() {
+                        if widgets::button(ui, shared.session().is_some(), widgets::Look::Primary, t("Import ...")).on_disabled_hover_text(t("Log in to the server of your hotel first.")).clicked() {
                             open = Some(index);
                         }
                         if ui.add(widgets::secondary_button(t("Delete"))).clicked() {
@@ -432,14 +457,14 @@ impl RoomRipView {
             });
         });
         if let Some(index) = open {
-            let (path, capture) = self.captures[index].clone();
+            let (path, capture) = (self.captures[index].path.clone(), self.captures[index].capture.clone());
             let door = capture.door_or_guess().unwrap_or(Door { x: 0, y: 0, dir: 2 });
             self.form = Some(Form { path, owner: String::new(), name: capture.name(), door, capture, include: BTreeSet::new(), category: None });
             self.state.lock().plan = None;
             self.state.lock().banner = None;
         }
         if let Some(index) = delete {
-            let path = self.captures[index].0.clone();
+            let path = self.captures[index].path.clone();
             let _ = std::fs::remove_file(&path);
             if self.form.as_ref().is_some_and(|f| f.path == path) {
                 self.form = None;
@@ -500,10 +525,10 @@ impl RoomRipView {
             ui.add_space(8.0);
             let previewed = plan.as_ref().is_some_and(|(p, _)| p == &form.path);
             ui.horizontal(|ui| {
-                if ui.add_enabled(!working && !form.owner.trim().is_empty(), widgets::secondary_button(t("Preview"))).clicked() {
+                if widgets::button(ui, !working && !form.owner.trim().is_empty(), widgets::Look::Secondary, t("Preview")).clicked() {
                     preview = true;
                 }
-                if ui.add_enabled(!working && previewed, widgets::primary_button(t("Import"))).clicked() {
+                if widgets::button(ui, !working && previewed, widgets::Look::Primary, t("Import")).clicked() {
                     import = true;
                 }
                 if working {
@@ -585,8 +610,7 @@ impl RoomRipView {
                     ui.label(tf("room {id} of {owner} on {server}", &[("id", &record.room_id.to_string()), ("owner", &record.owner_name), ("server", &record.server)]));
                     ui.label(RichText::new(&record.imported_at).size(11.5).color(palette.subtle));
                     let here = shared.session().is_some_and(|s| s.login().host == record.server);
-                    if ui
-                        .add_enabled(here && !working, widgets::secondary_button(t("Undo")))
+                    if widgets::button(ui, here && !working, widgets::Look::Secondary, t("Undo"))
                         .on_disabled_hover_text(tf("Log in to {server} to undo it.", &[("server", &record.server)]))
                         .clicked()
                     {
@@ -728,21 +752,20 @@ fn valuables(ui: &mut egui::Ui, palette: &Palette, plan: &ImportPlan, include: &
                 .color(palette.warning_text),
         );
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(left_out > 0, widgets::secondary_button(t("Include all")))
+            if widgets::button(ui, left_out > 0, widgets::Look::Secondary, t("Include all"))
                 .on_hover_text(t("Every LTD, rare and currency furni of the room becomes a tradeable copy in your hotel."))
                 .clicked()
             {
                 set(include, &mut items.iter().map(|v| v.key), true);
             }
-            if ui.add_enabled(left_out < items.len(), widgets::secondary_button(t("Leave all out"))).clicked() {
+            if widgets::button(ui, left_out < items.len(), widgets::Look::Secondary, t("Leave all out")).clicked() {
                 set(include, &mut items.iter().map(|v| v.key), false);
             }
             // Every one of a reason: an LTD or a furnidata rare is never in another reason's group.
             for (order, why) in &reasons {
                 let keys: Vec<(char, i32)> = items.iter().filter(|v| reason_order(v.why) == *order).map(|v| v.key).collect();
                 let all_in = keys.iter().all(|k| include.contains(k));
-                if ui.add_enabled(!all_in, widgets::secondary_button(&tf("Include every one: {reason}", &[("reason", reason_text(*why))]))).clicked() {
+                if widgets::button(ui, !all_in, widgets::Look::Secondary, &tf("Include every one: {reason}", &[("reason", reason_text(*why))])).clicked() {
                     set(include, &mut keys.into_iter(), true);
                 }
             }
