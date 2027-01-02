@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use aio_remote::doctor::{self, Facts, Service};
+use aio_remote::doctor::{self, Facts, RconState, Service};
 use aio_remote::schema_contract::{self, Found, NAMED_IN_A_LINE};
 use eframe::egui::{self, RichText};
 use parking_lot::Mutex;
@@ -33,6 +33,7 @@ pub enum Fix {
     CleanupEmulator,
     CameraUpload,
     CameraServer,
+    RconSecret,
 }
 
 impl Fix {
@@ -48,6 +49,7 @@ impl Fix {
             Fix::CleanupEmulator => t("Clean up emulator folder"),
             Fix::CameraUpload => t("Camera: browser draws"),
             Fix::CameraServer => t("Camera: server draws"),
+            Fix::RconSecret => t("Set RCON secret"),
         }
     }
 }
@@ -369,6 +371,22 @@ pub fn classify(facts: &Facts) -> Vec<Line> {
         Some(_) => lines.push(line(Status::Ok, t("Emulator folder"), t("Holds only what Octane-Emulator uses.").into(), None)),
         None => {}
     }
+    match facts.rcon {
+        Some(RconState::Missing) => lines.push(line(
+            Status::Warning,
+            t("RCON"),
+            t("config.ini has no rcon.secret: any program that reaches the emulator's RCON port may have the hotel do anything (a hotel migrated from Polaris keeps its old config.ini). Set RCON secret adds one and gives Octane CMS the same.").into(),
+            Some(Fix::RconSecret),
+        )),
+        Some(RconState::Set) => lines.push(line(Status::Ok, t("RCON"), t("RCON asks for its secret (rcon.secret).").into(), None)),
+        Some(RconState::AtomCms) => lines.push(line(
+            Status::Ok,
+            t("RCON"),
+            t("No rcon.secret, because Atom CMS sends none; RCON only answers the addresses in rcon.allowed.").into(),
+            None,
+        )),
+        None => {}
+    }
     if let Some(camera) = camera_line(facts) {
         lines.push(camera);
     }
@@ -542,14 +560,25 @@ impl View for DoctorView {
                                 ui.set_min_width(124.0);
                                 chip(ui, text, back, fore);
                             });
-                            ui.allocate_ui_with_layout(egui::vec2(150.0, 22.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                ui.set_min_width(150.0);
-                                ui.label(RichText::new(&item.title).size(13.0).strong());
+                            ui.allocate_ui_with_layout(egui::vec2(170.0, 22.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.set_width(170.0);
+                                ui.add(egui::Label::new(RichText::new(&item.title).size(13.0).strong()).wrap());
                             });
-                            ui.add(egui::Label::new(RichText::new(&item.detail).size(12.5).color(palette.muted)).wrap());
-                            if let Some(fix) = item.fix.filter(|_| item.status != Status::Ok) {
+                            // The Fix button keeps its own room on the right, so a long detail wraps before it.
+                            let fix = item.fix.filter(|_| item.status != Status::Ok).map(|fix| (fix, tf("Fix: {tool}", &[("tool", fix.label())])));
+                            let button_width = fix.as_ref().map_or(0.0, |(_, text)| {
+                                let font = egui::TextStyle::Button.resolve(ui.style());
+                                let text = ui.fonts(|f| f.layout_no_wrap(text.clone(), font, egui::Color32::WHITE).size().x);
+                                text + 2.0 * ui.spacing().button_padding.x + 16.0
+                            });
+                            let detail_width = (ui.available_width() - button_width).max(120.0);
+                            ui.allocate_ui_with_layout(egui::vec2(detail_width, 22.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.set_width(detail_width);
+                                ui.add(egui::Label::new(RichText::new(&item.detail).size(12.5).color(palette.muted)).wrap());
+                            });
+                            if let Some((fix, text)) = fix {
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.add(widgets::secondary_button(&tf("Fix: {tool}", &[("tool", fix.label())]))).clicked() {
+                                    if ui.add(widgets::secondary_button(&text)).clicked() {
                                         self.fix = Some(fix);
                                     }
                                 });
@@ -713,12 +742,15 @@ mod tests {
     #[test]
     fn a_table_the_emulator_stopped_reading_is_a_warning_the_restart_may_clear() {
         let columns = format!("{EVERY_COLUMN}\npet_foods.id\nwebsite_settings.id");
-        let statements = "CREATE TABLE `users` (`id` INT,\nCREATE TABLE IF NOT EXISTS `pet_foods` (`id` INT,";
+        // A later migration drops pet_foods; users_reserved_names is newer than the contract and still read.
+        let columns = format!("{columns}\nusers_reserved_names.id");
+        let statements = "CREATE TABLE `users` (`id` INT,\nCREATE TABLE IF NOT EXISTS `pet_foods` (`id` INT,\nCREATE TABLE `users_reserved_names` (\nDROP TABLE `pet_foods`;";
         let line = retired_line(&found_with_statements(&columns, statements)).unwrap();
         assert_eq!((line.status, line.fix), (Status::Warning, Some(Fix::RestartEmulator)));
         assert!(line.detail.contains("pet_foods"), "{}", line.detail);
         // website_settings is AtomCMS', in the same database and in none of Polaris' migrations.
         assert!(!line.detail.contains("website_settings"), "{}", line.detail);
+        assert!(!line.detail.contains("users_reserved_names"), "{}", line.detail);
         assert!(line.detail.contains("1 table(s)"), "{}", line.detail);
     }
 

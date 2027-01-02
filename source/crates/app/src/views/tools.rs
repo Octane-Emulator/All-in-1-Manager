@@ -54,6 +54,7 @@ enum Tool {
     RestartTraefik,
     RestartAll,
     CleanupEmulator,
+    RconSecret,
     CameraUpload,
     CameraServer,
     FixVisitorIps,
@@ -95,9 +96,10 @@ impl Tool {
             Tool::RestartTraefik => (n("Restart Traefik"), n("The Docker container on 80/443"), Icon::Swap),
             Tool::RestartAll => (n("Restart all"), n("MariaDB, emulator, NGINX, Traefik"), Icon::Play),
             Tool::CleanupEmulator => (n("Clean up emulator folder"), n("Polaris' leftovers and other stray files out, packed in an archive in /root first"), Icon::Folder),
+            Tool::RconSecret => (n("Set RCON secret"), n("rcon.secret for the emulator and the same for Octane CMS, so only they can use RCON"), Icon::Key),
             Tool::CameraUpload => (n("Camera: browser draws"), n("Photos drawn in the player's browser and uploaded (camera.render.mode upload)"), Icon::Image),
             Tool::CameraServer => (n("Camera: server draws"), n("The emulator draws photos from the room, with the gamedata's bundles (camera.render.mode server)"), Icon::Server),
-            Tool::FixVisitorIps => (n("Fix visitor IPs"), n("The players' real IP behind Cloudflare: Traefik, NGINX and Polaris"), Icon::Globe),
+            Tool::FixVisitorIps => (n("Fix visitor IPs"), n("The players' real IP behind Cloudflare: Traefik, NGINX and the emulator"), Icon::Globe),
             Tool::FirewallRules => (n("Firewall rules"), n("See, add and remove ufw rules (ports, addresses); SSH stays open for you"), Icon::Shield),
             Tool::EnableFirewall => (n("Enable firewall"), n("ufw on: SSH, 80 and 443 only (the Harden step's rules)"), Icon::Shield),
             Tool::DisableFirewall => (n("Disable firewall"), n("ufw off: every port is reachable again"), Icon::Alert),
@@ -105,7 +107,7 @@ impl Tool {
             Tool::CrowdSec => (n("CrowdSec whitelist and bans"), n("Addresses never banned; see and lift CrowdSec's bans"), Icon::Shield),
             Tool::BackupDatabase => (n("Create full database backup"), n("Dump on the server, download to this computer"), Icon::Download),
             Tool::ImportDatabase => (n("Import full database"), n("Replace the hotel database with a backup"), Icon::Folder),
-            Tool::ImportPlus => (n("Import Plus database"), n("PlusEMU furniture and catalog into Polaris"), Icon::Swap),
+            Tool::ImportPlus => (n("Import Plus database"), n("PlusEMU furniture and catalog into the hotel"), Icon::Swap),
             Tool::FurnitureLanguage => (n("Furniture language"), n("The furniture names in another hotel's language; the database follows"), Icon::Globe),
             Tool::CheckMultiheight => (n("Check multiheight"), n("Every multiheight against the states of the furni's .hab; too many heights fixed"), Icon::Wrench),
             Tool::RecoverSqlPassword => (n("Recover SQL password"), n("New MariaDB root password, saved in configuration"), Icon::Key),
@@ -147,7 +149,7 @@ impl Tool {
 /// The sections of the page, in order.
 const SECTIONS: [(&str, &[Tool]); 9] = [
     (n("Status"), &[Tool::HealthCheck, Tool::ServerStatus, Tool::EmulatorMonitor, Tool::Terminal]),
-    (n("Services"), &[Tool::RestartEmulator, Tool::RestartMariaDb, Tool::RestartNginx, Tool::RestartTraefik, Tool::RestartAll, Tool::CleanupEmulator]),
+    (n("Services"), &[Tool::RestartEmulator, Tool::RestartMariaDb, Tool::RestartNginx, Tool::RestartTraefik, Tool::RestartAll, Tool::CleanupEmulator, Tool::RconSecret]),
     (n("Visitors"), &[Tool::FixVisitorIps]),
     (n("Camera"), &[Tool::CameraUpload, Tool::CameraServer]),
     (n("Firewall"), &[Tool::FirewallRules, Tool::EnableFirewall, Tool::DisableFirewall]),
@@ -622,6 +624,7 @@ impl View for ToolsView {
                         Fix::CleanupEmulator => Tool::CleanupEmulator,
                         Fix::CameraUpload => Tool::CameraUpload,
                         Fix::CameraServer => Tool::CameraServer,
+                        Fix::RconSecret => Tool::RconSecret,
                     };
                     self.page = Page::Tools;
                     self.start_tool(tool, shared);
